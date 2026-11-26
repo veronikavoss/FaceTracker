@@ -57,15 +57,24 @@ class NativeMouseController:
        - 일반 커서 이동 시 OS 입력 큐를 거치지 않고 DWM 하드웨어 커서 좌표를 즉시 갱신합니다.
        - 크롬 등 앱이 먹통이 되어 '프로그램 닫기 / 응답 대기' 모달 창이 떠도 커서가 단 0.1초도 멈추지 않습니다.
 
-    3. 드래그 중(좌/우클릭 유지 상태): 비동기 mouse_event + 20ms SetCursorPos 안전망:
-       - 마우스 버튼이 눌려 있는 드래그 중에는 전용 고우선순위 워커 스레드가 mouse_event(MOUSEEVENTF_MOVE)를
-         전송하여 작업 표시줄 아이콘 정렬, 캡처 도구 영역 드래그, 창 이동, 텍스트 선택을 100% 지원합니다.
-       - 만약 드래그 중 워커가 OS 입력 큐에 20ms 이상 묶이면 즉시 SetCursorPos로 자동 페일오버하여
-         커서가 멈추는 상황을 원천 차단합니다.
+    3. 드래그 중(좌/우클릭 유지 상태): 절대좌표(ABSOLUTE|VIRTUALDESK) 비동기 mouse_event + 20ms SetCursorPos 안전망:
+       - 상대좌표(MOUSEEVENTF_MOVE 단독)는 Windows 제어판 포인터 속도·가속도('포인터 정확도 향상')가
+         이중 적용되어 드래그할 때 갑자기 빨라지는 문제가 발생합니다.
+       - 따라서 드래그 중에는 현재 커서 좌표 + (dx, dy)를 가상 데스크톱 정규화 절대좌표(0~65535)로 변환해
+         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK로 전송합니다.
+       - 이로써 Windows 자체 마우스 가속을 완전히 우회하여 평소 이동(SetCursorPos)과 100% 동일한
+         1:1 픽셀 이동 속도를 유지하면서도, 작업 표시줄 아이콘 정렬·캡처 도구·창 이동·드래그 앤 드롭을 완벽 지원합니다.
+       - 만약 드래그 중 워커가 OS 입력 큐에 20ms 이상 묶이면 즉시 SetCursorPos로 자동 페일오버합니다.
     """
     VK_LBUTTON = 0x01
     VK_RBUTTON = 0x02
     MOUSEEVENTF_MOVE = 0x0001
+    MOUSEEVENTF_VIRTUALDESK = 0x4000
+    MOUSEEVENTF_ABSOLUTE = 0x8000
+    SM_XVIRTUALSCREEN = 76
+    SM_YVIRTUALSCREEN = 77
+    SM_CXVIRTUALSCREEN = 78
+    SM_CYVIRTUALSCREEN = 79
 
     def __init__(self):
         self.user32 = ctypes.windll.user32
@@ -77,6 +86,8 @@ class NativeMouseController:
         self.user32.SetCursorPos.restype = wintypes.BOOL
         self.user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
         self.user32.GetAsyncKeyState.restype = ctypes.c_short
+        self.user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        self.user32.GetSystemMetrics.restype = ctypes.c_int
         self.user32.mouse_event.argtypes = [
             wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t
         ]
@@ -94,15 +105,48 @@ class NativeMouseController:
 
         self._pt = _POINT()
 
-        # 드래그 시 mouse_event 전담 백그라운드 워커 스레드 시작
+        # 드래그 시 절대좌표 mouse_event 전담 백그라운드 워커 스레드 시작
         self._worker_thread = threading.Thread(
             target=self._worker_loop, name="NativeMouseDragWorker", daemon=True
         )
         self._worker_thread.start()
 
+    def _pixel_to_abs_virtual(self, tx: int, ty: int):
+        """
+        물리 픽셀 좌표 (tx, ty)를 Windows VIRTUALDESK 절대좌표 (0~65535)로 1:1 무오차 변환.
+        - 픽셀 정중앙(+0.5) 매핑으로 1px 절삭/밀림 없이 SetCursorPos와 100% 동일한 이동량을 보장합니다.
+        - 다중 모니터(음수 좌표 포함) 환경도 완벽히 지원합니다.
+        """
+        vx = self.user32.GetSystemMetrics(self.SM_XVIRTUALSCREEN)
+        vy = self.user32.GetSystemMetrics(self.SM_YVIRTUALSCREEN)
+        vw = max(1, self.user32.GetSystemMetrics(self.SM_CXVIRTUALSCREEN))
+        vh = max(1, self.user32.GetSystemMetrics(self.SM_CYVIRTUALSCREEN))
+
+        clamped_x = max(vx, min(vx + vw - 1, tx))
+        clamped_y = max(vy, min(vy + vh - 1, ty))
+
+        if clamped_x <= vx:
+            abs_x = 0
+        elif clamped_x >= vx + vw - 1:
+            abs_x = 65535
+        else:
+            abs_x = int(((clamped_x - vx) + 0.5) * 65536.0 / vw)
+
+        if clamped_y <= vy:
+            abs_y = 0
+        elif clamped_y >= vy + vh - 1:
+            abs_y = 65535
+        else:
+            abs_y = int(((clamped_y - vy) + 0.5) * 65536.0 / vh)
+
+        return abs_x, abs_y
+
     def _worker_loop(self):
-        """드래그 중 상대 이동(mouse_event) 주입 전담 고우선순위 백그라운드 스레드"""
+        """드래그 중 절대좌표 이동(MOUSEEVENTF_MOVE | ABSOLUTE | VIRTUALDESK) 주입 전담 고우선순위 스레드"""
         config.set_current_thread_high_priority()
+        pt = _POINT()
+        abs_flags = self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE | self.MOUSEEVENTF_VIRTUALDESK
+
         while True:
             self._wake_event.wait()
             self._wake_event.clear()
@@ -119,13 +163,9 @@ class NativeMouseController:
             # Win32 호출 진입 직전에 타임스탬프를 기록하여 20ms 안전망이 100% 정확히 작동하도록 보장
             self._worker_busy_since = time.monotonic()
             try:
-                self.user32.mouse_event(
-                    self.MOUSEEVENTF_MOVE,
-                    ctypes.c_uint32(dx).value,
-                    ctypes.c_uint32(dy).value,
-                    0,
-                    0
-                )
+                if self.user32.GetCursorPos(ctypes.byref(pt)):
+                    abs_x, abs_y = self._pixel_to_abs_virtual(pt.x + dx, pt.y + dy)
+                    self.user32.mouse_event(abs_flags, abs_x, abs_y, 0, 0)
             except Exception:
                 pass
             finally:
