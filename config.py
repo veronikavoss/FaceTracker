@@ -118,28 +118,70 @@ def get_current_profile_data(config):
     }
 
 # ========================================================
-# Windows 작업 세트(Working Set) 메모리 최적화 유틸리티
+# Windows OS 프로세스/스레드 우선순위 격상 및 권한 유틸리티
 # ========================================================
 _kernel32 = None
+_shell32 = None
+HIGH_PRIORITY_CLASS = 0x00000080
+THREAD_PRIORITY_HIGHEST = 2
+
 if sys.platform == "win32":
     try:
         import ctypes
         from ctypes import wintypes
         _kernel32 = ctypes.windll.kernel32
-        _kernel32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
-        _kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+        _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        _kernel32.GetCurrentThread.restype = wintypes.HANDLE
+        _kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        _kernel32.SetPriorityClass.restype = wintypes.BOOL
+        _kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        _kernel32.SetThreadPriority.restype = wintypes.BOOL
+        _shell32 = ctypes.windll.shell32
+        _shell32.IsUserAnAdmin.restype = wintypes.BOOL
     except Exception:
         _kernel32 = None
+        _shell32 = None
+
+def elevate_process_priority():
+    """
+    장애인 보조공학 마우스 트래커가 크롬 등 타 앱의 CPU 100% 폭주·응답 없음 상황에서도
+    OS 스케줄러에서 절대 밀리지 않도록 프로세스 우선순위를 HIGH_PRIORITY_CLASS로 격상합니다.
+    """
+    if _kernel32:
+        try:
+            h_proc = _kernel32.GetCurrentProcess()
+            _kernel32.SetPriorityClass(h_proc, HIGH_PRIORITY_CLASS)
+        except Exception:
+            pass
+
+def set_current_thread_high_priority():
+    """현재 스레드(카메라 추적·마우스 제어)의 우선순위를 THREAD_PRIORITY_HIGHEST로 격상합니다."""
+    if _kernel32:
+        try:
+            h_thread = _kernel32.GetCurrentThread()
+            _kernel32.SetThreadPriority(h_thread, THREAD_PRIORITY_HIGHEST)
+        except Exception:
+            pass
+
+def is_running_as_admin() -> bool:
+    """현재 프로세스가 관리자 권한(High Integrity, UIPI 돌파 상태)으로 실행 중인지 확인합니다."""
+    if _shell32:
+        try:
+            return bool(_shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    return False
 
 def trim_process_memory():
-    """Windows OS에 프로세스의 불필요한 작업 세트(Working Set) 메모리를 즉시 반환하도록 요청하여 메모리 점유율을 극소화"""
+    """
+    가벼운 Python 가비지 컬렉션만 수행합니다.
+    * 중요: 과거 SetProcessWorkingSetSize(-1, -1) 호출은 AI 모델(YuNet) 및 OpenCV 버퍼를
+      디스크 가상 메모리로 강제 페이지아웃시켜 외부 앱 부하 시 하드 페이지 폴트(프리징)를
+      유발했으므로 완전히 제거하여 물리 RAM 상주 안정성을 100% 보장합니다.
+    """
     try:
         import gc
         gc.collect()
-        if _kernel32:
-            import ctypes
-            h_process = _kernel32.GetCurrentProcess()
-            _kernel32.SetProcessWorkingSetSize(h_process, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
     except Exception:
         pass
 

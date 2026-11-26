@@ -5,6 +5,7 @@ import time
 import ctypes
 from ctypes import wintypes
 import threading
+import queue
 from typing import Any
 
 def play_sound(freq, duration):
@@ -53,7 +54,14 @@ SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
 SWP_NOOWNERZORDER = 0x0200
+SWP_ASYNCWINDOWPOS = 0x4000
 GW_HWNDPREV = 3
+
+CLICKBAR_MUTEX_NAME = "Local\\FaceTracker_ClickBar_SingleInstance_Mutex"
+CLICKBAR_SHUTDOWN_EVENT_NAME = "Local\\FaceTracker_ClickBar_Shutdown_Event"
+HIGH_PRIORITY_CLASS = 0x00000080
+THREAD_PRIORITY_HIGHEST = 2
+WAIT_OBJECT_0 = 0
 
 # 64-bit Windows ctypes API 타입 시그니처 명시 (포인터 인자 오류 및 1400 에러 원천 차단)
 user32.SetWindowPos.argtypes = [
@@ -76,6 +84,14 @@ user32.GetWindow.restype = wintypes.HWND
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+
+user32.mouse_event.argtypes = [
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t
+]
+user32.mouse_event.restype = None
+
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -96,18 +112,84 @@ WINEVENTPROC = ctypes.WINFUNCTYPE(
 )
 
 kernel32 = ctypes.windll.kernel32
-kernel32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
-kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.GetCurrentThread.restype = wintypes.HANDLE
+kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.SetPriorityClass.restype = wintypes.BOOL
+kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+kernel32.SetThreadPriority.restype = wintypes.BOOL
+kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateEventW.restype = wintypes.HANDLE
+kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+kernel32.ResetEvent.restype = wintypes.BOOL
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+def elevate_process_priority():
+    """타 앱 CPU 100% 폭주·응답 없음 상황에서도 클릭바가 밀리지 않도록 HIGH_PRIORITY_CLASS로 격상"""
+    try:
+        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), HIGH_PRIORITY_CLASS)
+    except Exception:
+        pass
 
 def trim_process_memory():
-    """Windows OS에 사용하지 않는 작업 세트(Working Set) 메모리를 반환하도록 요청하여 메모리 점유율을 1~3MB대로 극소화"""
+    """
+    가벼운 Python 가비지 컬렉션만 수행합니다.
+    (SetProcessWorkingSetSize(-1, -1) 호출은 물리 RAM을 디스크로 강제 페이지아웃시켜
+    외부 앱 부하 시 프리징을 유발하므로 제거했습니다.)
+    """
     try:
         import gc
         gc.collect()
-        h_process = kernel32.GetCurrentProcess()
-        kernel32.SetProcessWorkingSetSize(h_process, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
     except Exception:
         pass
+
+
+class _AsyncClickDispatcher:
+    """
+    마우스 클릭(mouse_event) 주입을 Qt 메인 UI 스레드에서 완전히 분리한 비동기 워커.
+    - 응답 없음 창이나 모달 창 위에서 클릭이 발생해도 ClickBar UI 및 25ms 머무름 타이머가
+      단 1ms도 멈추지 않도록 보장합니다.
+    """
+    def __init__(self):
+        self._queue = queue.Queue()
+        self._thread = threading.Thread(target=self._loop, name="ClickBarMouseWorker", daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        try:
+            kernel32.SetThreadPriority(kernel32.GetCurrentThread(), THREAD_PRIORITY_HIGHEST)
+        except Exception:
+            pass
+        while True:
+            action = self._queue.get()
+            try:
+                if action == "LEFT":
+                    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                elif action == "DOUBLE":
+                    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                    time.sleep(0.04)
+                    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                elif action == "DRAG_DOWN":
+                    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                elif action == "DRAG_UP":
+                    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                elif action == "RIGHT":
+                    user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+                    user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+            except Exception:
+                pass
+
+    def dispatch(self, action: str):
+        self._queue.put(action)
+
+
+_click_dispatcher = _AsyncClickDispatcher()
 
 def get_base_dir():
     """
@@ -614,7 +696,7 @@ class ClickBarSetupDialog(QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         hwnd = self.winId()
-        user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002)
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS)
         # 설정창 표시 후에도 클릭바가 항상 더 최우선 최상단이 되도록 보장
         if self.parent_window and hasattr(self.parent_window, '_ensure_topmost') and self.parent_window.cfg.get("always_on_top", True):
             self.parent_window._ensure_topmost()
@@ -713,11 +795,16 @@ class ClickBarWindow(QWidget):
         self._is_updating_topmost = False
         self._setup_foreground_hook()
 
-        # 4. 메모리 최적화: 초기 UI 렌더링 직후 및 60초 주기 자동 트림 (점유율 1~3MB대 유지)
-        QTimer.singleShot(800, trim_process_memory)
-        self.mem_trim_timer = QTimer(self)
-        self.mem_trim_timer.timeout.connect(trim_process_memory)
-        self.mem_trim_timer.start(60000)
+        # 4. FaceTracker로부터 FindWindowW 없이 안전하게 종료 신호를 수신하기 위한 커널 이벤트 생성
+        self._shutdown_event_handle = None
+        try:
+            self._shutdown_event_handle = kernel32.CreateEventW(
+                None, True, False, CLICKBAR_SHUTDOWN_EVENT_NAME
+            )
+            if self._shutdown_event_handle:
+                kernel32.ResetEvent(self._shutdown_event_handle)
+        except Exception:
+            self._shutdown_event_handle = None
 
     def _setup_foreground_hook(self):
         """다른 창이 최상위로 올라왔을 때 감지하여 클릭바를 최상단에 안전하게 유지하는 훅"""
@@ -771,9 +858,9 @@ class ClickBarWindow(QWidget):
 
     def _ensure_topmost(self):
         """
-        [DwellClicker 바이너리 공법 이식] 클릭바가 화면 최상단(HWND_TOPMOST)에 위치하도록 강제 유지
-        - DwellClicker와 100% 동일한 Win32 플래그(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE = 0x0013) 사용
-        - 포커스 뺏김(깜빡임) 0%, 어떤 전체화면/최상위 창보다 확실하게 맨 위로 복귀
+        클릭바가 화면 최상단(HWND_TOPMOST)에 위치하도록 비동기 강제 유지.
+        - SWP_ASYNCWINDOWPOS(0x4000)를 포함하여 외부 창이나 응답 없음 모달 창(WerFault.exe)이
+          Z-Order 락을 걸고 있더라도 클릭바가 절대 블로킹되지 않고 즉시 최상위에 유지됩니다.
         """
         if not self.cfg.get("always_on_top", True) or not self.isVisible():
             return
@@ -782,7 +869,7 @@ class ClickBarWindow(QWidget):
         self._is_updating_topmost = True
         try:
             hwnd = int(self.winId())
-            flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+            flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
             user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
         except Exception:
             pass
@@ -810,7 +897,7 @@ class ClickBarWindow(QWidget):
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         style = (style | WS_EX_APPWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_TOOLWINDOW
 
-        swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+        swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS
 
         if enabled:
             style |= WS_EX_TOPMOST
@@ -1061,7 +1148,7 @@ class ClickBarWindow(QWidget):
     def _release_drag(self):
         """드래그 상태 마우스 버튼 업 해제"""
         if self.is_dragging_mouse:
-            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            _click_dispatcher.dispatch("DRAG_UP")
             self.is_dragging_mouse = False
             self.cooldown_end_time = time.time() + 0.6
             if "DRAG" in self.buttons:
@@ -1112,6 +1199,13 @@ class ClickBarWindow(QWidget):
     # ========================================================
     def _check_dwell_tick(self):
         try:
+            # 0. FaceTracker로부터 커널 종료 이벤트가 수신되었는지 0ms 비블로킹 확인
+            if self._shutdown_event_handle:
+                if kernel32.WaitForSingleObject(self._shutdown_event_handle, 0) == WAIT_OBJECT_0:
+                    kernel32.ResetEvent(self._shutdown_event_handle)
+                    self.close()
+                    return
+
             # 1. Qt의 전역 논리 좌표계(QPoint)로 커서 위치 획득 (High-DPI 배율 자동 보정)
             cur_pos = QCursor.pos()
             cur_x = cur_pos.x()
@@ -1266,9 +1360,8 @@ class ClickBarWindow(QWidget):
                 handled = True
 
         if not handled:
-            # 특정 위젯이 잡히지 않은 경우에만 OS 레벨 마우스 클릭 발생
-            user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            # 특정 위젯이 잡히지 않은 경우에만 비동기 OS 레벨 마우스 클릭 발생
+            _click_dispatcher.dispatch("LEFT")
 
         if self.cfg.get("sound_enabled", True):
             play_click_sound()
@@ -1289,26 +1382,21 @@ class ClickBarWindow(QWidget):
             self._on_button_clicked(target_btn_key)
 
     def _trigger_mouse_action(self, gx, gy):
-        """선택된 모드에 따른 실제 윈도우 마우스 이벤트 발생"""
+        """선택된 모드에 따른 비동기 윈도우 마우스 이벤트 발생 (UI/타이머 블로킹 0ms)"""
         mode = self.cfg.get("current_mode", "LEFT")
         now = time.time()
 
         if mode == "LEFT":
-            user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            _click_dispatcher.dispatch("LEFT")
 
         elif mode == "DOUBLE":
-            user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-            time.sleep(0.04)
-            user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            _click_dispatcher.dispatch("DOUBLE")
             self.cooldown_end_time = now + 0.5
 
         elif mode == "DRAG":
             if not self.is_dragging_mouse:
                 # 1단계: 마우스 좌클릭 누른 상태 시작
-                user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                _click_dispatcher.dispatch("DRAG_DOWN")
                 self.is_dragging_mouse = True
                 self.drag_mouse_start_time = now
                 self.cooldown_end_time = now + 0.4  # 시작 직후 0.4초간 즉시 드롭 방지
@@ -1317,7 +1405,7 @@ class ClickBarWindow(QWidget):
                     self.buttons["DRAG"].update()
             else:
                 # 2단계: 마우스 좌클릭 해제 (드롭 완료)
-                user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                _click_dispatcher.dispatch("DRAG_UP")
                 self.is_dragging_mouse = False
                 self.cooldown_end_time = now + 0.6  # 드롭 후 0.6초간 안전 쿨다운
                 if "DRAG" in self.buttons:
@@ -1325,8 +1413,7 @@ class ClickBarWindow(QWidget):
                     self.buttons["DRAG"].update()
 
         elif mode == "RIGHT":
-            user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
-            user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+            _click_dispatcher.dispatch("RIGHT")
             self.cooldown_end_time = now + 0.5
 
         # 클릭 사운드 피드백 (click.wav 재생)
@@ -1353,11 +1440,15 @@ class ClickBarWindow(QWidget):
             except Exception:
                 pass
             self._hook = None
-        # 종료 시 드래그 및 타이머 해제
+        # 종료 시 드래그, 타이머, 커널 이벤트 핸들 해제
         self._release_drag()
         self.dwell_timer.stop()
-        if hasattr(self, 'mem_trim_timer') and self.mem_trim_timer:
-            self.mem_trim_timer.stop()
+        if hasattr(self, '_shutdown_event_handle') and self._shutdown_event_handle:
+            try:
+                kernel32.CloseHandle(self._shutdown_event_handle)
+            except Exception:
+                pass
+            self._shutdown_event_handle = None
         event.accept()
         app = QApplication.instance()
         if app:
@@ -1371,17 +1462,13 @@ _clickbar_mutex = None
 
 def main():
     global _clickbar_mutex
-    # 1. 단일 인스턴스 보장 (Single Instance Guard): 이미 실행 중이면 기존 창 활성화 후 즉시 종료
+    # 0. 프로세스 우선순위를 HIGH_PRIORITY_CLASS로 즉시 격상
+    elevate_process_priority()
+
+    # 1. 단일 인스턴스 보장 (Single Instance Guard): FindWindowW 없이 커널 Mutex만으로 0ms 검사
     ERROR_ALREADY_EXISTS = 183
-    _clickbar_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\FaceTracker_ClickBar_SingleInstance_Mutex")
+    _clickbar_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, CLICKBAR_MUTEX_NAME)
     if ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
-        # 이미 실행 중인 클릭바 창이 있으면 최상위로 띄우고 종료
-        hwnd = ctypes.windll.user32.FindWindowW(None, "ClickBar")
-        if not hwnd:
-            hwnd = ctypes.windll.user32.FindWindowW(None, "Enable Viacam - ClickBar")
-        if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            ctypes.windll.user32.SetForegroundWindow(hwnd)
         sys.exit(0)
 
     try:

@@ -9,7 +9,7 @@ import ctypes
 from ctypes import wintypes
 import struct
 from filters import EMASmoothingFilter
-from config import get_base_dir, trim_process_memory
+from config import get_base_dir, set_current_thread_high_priority
 
 # ========================================================
 # DirectShow IKsPropertySet API 선언 (카메라 고급 제어)
@@ -229,7 +229,6 @@ class FaceTracker(threading.Thread):
                 except Exception:
                     pass
                 self.cap = None
-        trim_process_memory()
 
     def restart_camera(self):
         """GUI 또는 외부 스레드에서 안전하게 카메라 재설정을 요청 (스레드 간 충돌 100% 방지)"""
@@ -249,7 +248,6 @@ class FaceTracker(threading.Thread):
         self.prev_brightness = None
         self._idle_nose = None
         self.yunet_filter.reset()
-        trim_process_memory()
 
     def set_auto_exposure(self, auto):
         if self.cap and self.cap.isOpened():
@@ -461,6 +459,8 @@ class FaceTracker(threading.Thread):
         return False
 
     def run(self):
+        # 카메라 캡처 및 마우스 추적 스레드를 최고 우선순위(THREAD_PRIORITY_HIGHEST)로 격상
+        set_current_thread_high_priority()
         with self.camera_lock:
             if not self._open_camera():
                 self.running = False

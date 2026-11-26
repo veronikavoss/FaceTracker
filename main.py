@@ -6,17 +6,19 @@ os.environ["OMP_NUM_THREADS"] = "1"
 import sys
 import time
 import traceback
+import ctypes
+import threading
+from ctypes import wintypes
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QImage
-from pynput import keyboard  # type: ignore
 import cv2
 
 from tracker import FaceTracker
 from gui import FaceTrackerGUI
 import config
 
-# Windows 부팅 시(시작 프로그램) CWD가 C:\Windows\System32로 시작되어
+# Windows 부팅 시(시작 프로그램/작업 스케줄러) CWD가 C:\Windows\System32로 시작되어
 # 권한 오류나 설정/모델 파일을 찾지 못하고 종료되는 문제를 100% 방지하기 위해
 # 프로세스 시작 즉시 CWD를 실행 파일이 위치한 폴더로 전환합니다.
 try:
@@ -38,141 +40,110 @@ def global_exception_handler(exctype, value, tb):
 
 sys.excepthook = global_exception_handler
 
-import ctypes
-import threading
-from PySide6.QtCore import QTimer
-
-from ctypes import wintypes
 
 class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
+
 class NativeMouseController:
     """
-    초저지연(0ms) Non-Blocking 하이브리드 네이티브 마우스 컨트롤러.
-    
-    1. 트래커 스레드 완전 격리 (Non-Blocking Zero-Lag):
-       - 트래커 스레드는 이동량(dx, dy)을 전용 큐에 등록하고 0ms 만에 즉시 리턴합니다.
-       - Windows 입력 서브시스템이나 외부 응답 없음 창(Chrome 등)으로 인해 OS 함수가 지연되더라도,
-         카메라 영상 캡처 및 얼굴 추적 스레드는 30 FPS로 자유롭게 계속 실행되므로
-         워치독 오판으로 인한 카메라 깜빡임(재시작)이 100% 원천 차단됩니다.
-    
-    2. 응답 없음(Hung) 창 실시간 감지 & SetCursorPos 하드웨어 바이패스:
-       - 포그라운드 창이 멈췄는지 Windows 공식 IsHungAppWindow 및 SendMessageTimeout(25ms)으로 실시간 판별합니다.
-       - 크롬 등 창이 먹통이면 시스템 입력 큐에 mouse_event를 넣지 않고,
-         SetCursorPos를 통해 DWM 하드웨어 커서를 즉시 강제 이동시킵니다.
-       - 따라서 다른 마우스로 다른 창을 클릭할 필요 없이, 먹통 창 위에서도 커서가 자유롭게 움직여
-         창 닫기나 작업 표시줄 이동을 즉시 수행할 수 있습니다.
-    
-    3. 정상 상태 네이티브 드래그 및 마우스 가속도 보장:
-       - 정상 창 위에서는 mouse_event(MOUSEEVENTF_MOVE)를 호출하여
-         작업 표시줄 아이콘 순서 변경, 캡처 도구 영역 사각형 드래그, 브라우저 드래그 앤 드롭을
-         100% 완벽하게 지원합니다.
+    외부 창 완전 절연(Zero-Coupling) 초저지연 네이티브 마우스 컨트롤러.
+
+    1. 외부 창 상태 검사(SendMessageTimeoutW / IsHungAppWindow) 완전 폐기:
+       - 응답 없음(Hung) 창이나 WerFault.exe 모달 창과 일절 통신하지 않으므로
+         외부 앱 프리징에 의해 트래커나 마우스 워커가 연쇄 블로킹될 가능성을 0%로 차단합니다.
+
+    2. 평소 이동: SetCursorPos 0ms 상시 직결:
+       - 일반 커서 이동 시 OS 입력 큐를 거치지 않고 DWM 하드웨어 커서 좌표를 즉시 갱신합니다.
+       - 크롬 등 앱이 먹통이 되어 '프로그램 닫기 / 응답 대기' 모달 창이 떠도 커서가 단 0.1초도 멈추지 않습니다.
+
+    3. 드래그 중(좌/우클릭 유지 상태): 비동기 mouse_event + 20ms SetCursorPos 안전망:
+       - 마우스 버튼이 눌려 있는 드래그 중에는 전용 고우선순위 워커 스레드가 mouse_event(MOUSEEVENTF_MOVE)를
+         전송하여 작업 표시줄 아이콘 정렬, 캡처 도구 영역 드래그, 창 이동, 텍스트 선택을 100% 지원합니다.
+       - 만약 드래그 중 워커가 OS 입력 큐에 20ms 이상 묶이면 즉시 SetCursorPos로 자동 페일오버하여
+         커서가 멈추는 상황을 원천 차단합니다.
     """
-    SMTO_ABORTIFHUNG = 0x0002
+    VK_LBUTTON = 0x01
+    VK_RBUTTON = 0x02
+    MOUSEEVENTF_MOVE = 0x0001
 
     def __init__(self):
         self.user32 = ctypes.windll.user32
-        
+
         # Win32 API 64비트 시그니처 완전 명시
         self.user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
         self.user32.GetCursorPos.restype = wintypes.BOOL
         self.user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
         self.user32.SetCursorPos.restype = wintypes.BOOL
+        self.user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        self.user32.GetAsyncKeyState.restype = ctypes.c_short
         self.user32.mouse_event.argtypes = [
-            ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong
+            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t
         ]
-        self.user32.GetForegroundWindow.restype = wintypes.HWND
-        self.user32.IsHungAppWindow.argtypes = [wintypes.HWND]
-        self.user32.IsHungAppWindow.restype = wintypes.BOOL
-        self.user32.SendMessageTimeoutW.argtypes = [
-            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
-            wintypes.UINT, wintypes.UINT, ctypes.POINTER(wintypes.DWORD)
-        ]
-        self.user32.SendMessageTimeoutW.restype = wintypes.LPARAM
+        self.user32.mouse_event.restype = None
 
         self.accum_x = 0.0
         self.accum_y = 0.0
-        
-        # 스레드 안전 이동 버퍼 및 워커
+
+        # 드래그 전용 비동기 이동 버퍼 및 워커
         self._lock = threading.Lock()
         self._wake_event = threading.Event()
         self._pending_dx = 0
         self._pending_dy = 0
         self._worker_busy_since = 0.0
-        
-        # 마지막 창 응답성 캐시 (매 프레임 SendMessageTimeout 오버헤드 방지: 0.15초 캐시)
-        self._last_hung_check_time = 0.0
-        self._is_foreground_hung = False
-        
+
         self._pt = _POINT()
-        self._dw_res = wintypes.DWORD()
-        
-        # 마우스 디스패처 워커 스레드 시작
-        self._worker_thread = threading.Thread(target=self._worker_loop, name="NativeMouseWorker", daemon=True)
+
+        # 드래그 시 mouse_event 전담 백그라운드 워커 스레드 시작
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop, name="NativeMouseDragWorker", daemon=True
+        )
         self._worker_thread.start()
 
-    def _check_window_hung(self) -> bool:
-        """포그라운드 창이 응답 없음(Hung) 상태인지 초고속 검사 (0.15초 캐시)"""
-        now = time.time()
-        if now - self._last_hung_check_time < 0.15:
-            return self._is_foreground_hung
-            
-        self._last_hung_check_time = now
-        try:
-            fg_hwnd = self.user32.GetForegroundWindow()
-            if not fg_hwnd:
-                self._is_foreground_hung = False
-                return False
-                
-            # 1. Windows 공식 IsHungAppWindow 검사
-            if self.user32.IsHungAppWindow(fg_hwnd):
-                self._is_foreground_hung = True
-                return True
-                
-            # 2. 크롬 등 탭 멈춤 시 즉각 25ms 핑 테스트 (WM_NULL)
-            ret = self.user32.SendMessageTimeoutW(
-                fg_hwnd, 0, 0, 0, self.SMTO_ABORTIFHUNG, 25, ctypes.byref(self._dw_res)
-            )
-            # 25ms 내 응답이 없거나 0이면 멈춘 창으로 판단
-            self._is_foreground_hung = (ret == 0)
-            return self._is_foreground_hung
-        except Exception:
-            self._is_foreground_hung = False
-            return False
-
     def _worker_loop(self):
-        """마우스 입력 주입 전담 백그라운드 스레드"""
-        pt = _POINT()
+        """드래그 중 상대 이동(mouse_event) 주입 전담 고우선순위 백그라운드 스레드"""
+        config.set_current_thread_high_priority()
         while True:
             self._wake_event.wait()
             self._wake_event.clear()
-            
+
             with self._lock:
                 dx = self._pending_dx
                 dy = self._pending_dy
                 self._pending_dx = 0
                 self._pending_dy = 0
-                
+
             if dx == 0 and dy == 0:
                 continue
-                
-            try:
-                # 포그라운드 창이 멈춘 상태인 경우: SetCursorPos로 즉각 강제 이동 (입력 큐 블로킹 원천 차단)
-                if self._check_window_hung():
-                    if self.user32.GetCursorPos(ctypes.byref(pt)):
-                        self.user32.SetCursorPos(pt.x + dx, pt.y + dy)
-                    continue
 
-                # 정상 창인 경우: mouse_event로 상대 이동 주입 (가속도 및 드래그 완벽 지원)
-                self._worker_busy_since = time.time()
-                self.user32.mouse_event(0x0001, dx, dy, 0, 0)
-                self._worker_busy_since = 0.0
+            # Win32 호출 진입 직전에 타임스탬프를 기록하여 20ms 안전망이 100% 정확히 작동하도록 보장
+            self._worker_busy_since = time.monotonic()
+            try:
+                self.user32.mouse_event(
+                    self.MOUSEEVENTF_MOVE,
+                    ctypes.c_uint32(dx).value,
+                    ctypes.c_uint32(dy).value,
+                    0,
+                    0
+                )
             except Exception:
+                pass
+            finally:
                 self._worker_busy_since = 0.0
+
+    def _is_mouse_button_down(self) -> bool:
+        """좌클릭 또는 우클릭이 현재 눌린 드래그 상태인지 비블로킹 커널 상태 조회"""
+        try:
+            l_down = (self.user32.GetAsyncKeyState(self.VK_LBUTTON) & 0x8000) != 0
+            if l_down:
+                return True
+            r_down = (self.user32.GetAsyncKeyState(self.VK_RBUTTON) & 0x8000) != 0
+            return r_down
+        except Exception:
+            return False
 
     def move(self, dx, dy):
-        """추적 스레드에서 호출되는 초고속 이동 디스패치 (0ms 지연 및 절대 블로킹 없음)"""
+        """추적 스레드에서 호출되는 0ms 무중단 커서 이동 디스패치"""
         self.accum_x += dx
         self.accum_y += dy
 
@@ -185,31 +156,134 @@ class NativeMouseController:
         if move_x == 0 and move_y == 0:
             return
 
-        # [안전망] 만약 워커 스레드가 OS 내부 블로킹에 40ms 이상 묶여 있다면:
-        # 트래커 스레드가 기다리지 않고 직접 SetCursorPos로 커서를 즉시 이동시킴
-        busy_time = self._worker_busy_since
-        if busy_time > 0 and (time.time() - busy_time) > 0.04:
+        # 1. 평소 일반 이동 (드래그 중이 아님):
+        #    외부 창 상태와 100% 무관하게 DWM 하드웨어 커서를 SetCursorPos로 0ms 직접 이동
+        if not self._is_mouse_button_down():
             if self.user32.GetCursorPos(ctypes.byref(self._pt)):
                 self.user32.SetCursorPos(self._pt.x + move_x, self._pt.y + move_y)
             return
 
-        # 일반 상황: 워커 스레드로 0ms 비동기 누적 전달
+        # 2. 드래그 중 (좌/우클릭 유지 상태):
+        #    워커가 OS 입력 큐에 20ms 이상 묶여 있으면 즉시 SetCursorPos로 페일오버
+        busy_since = self._worker_busy_since
+        if busy_since > 0.0 and (time.monotonic() - busy_since) > 0.02:
+            if self.user32.GetCursorPos(ctypes.byref(self._pt)):
+                self.user32.SetCursorPos(self._pt.x + move_x, self._pt.y + move_y)
+            return
+
+        # 정상 드래그: 고우선순위 워커 스레드로 비동기 전달 (드래그 앤 드롭/캡처/아이콘 정렬 완벽 지원)
         with self._lock:
             self._pending_dx += move_x
             self._pending_dy += move_y
         self._wake_event.set()
 
-# 초고속 네이티브 마우스 컨트롤러 초기화
+
+class Win32HotkeyPoller(threading.Thread):
+    """
+    전역 로우레벨 키보드 훅(pynput WH_KEYBOARD_LL)을 완전히 제거한 무훅(Hookless) 단축키 감지기.
+
+    - WH_KEYBOARD_LL 훅은 Windows 전체 입력 스트림과 Python GIL이 얽혀 타 앱 프리징 시
+      연쇄 지연/멈춤을 유발할 수 있습니다.
+    - GetAsyncKeyState 커널 키 상태 조회(25ms 주기)는 OS 입력 큐를 일절 가로채지 않으며
+      어떤 앱이 응답 없음 상태여도 0ms 블로킹으로 단축키 토글을 안정적으로 수행합니다.
+    """
+    _SPECIAL_VK_MAP = {
+        "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73,
+        "f5": 0x74, "f6": 0x75, "f7": 0x76, "f8": 0x77,
+        "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+        "f13": 0x7C, "f14": 0x7D, "f15": 0x7E, "f16": 0x7F,
+        "f17": 0x80, "f18": 0x81, "f19": 0x82, "f20": 0x83,
+        "f21": 0x84, "f22": 0x85, "f23": 0x86, "f24": 0x87,
+        "esc": 0x1B, "escape": 0x1B, "space": 0x20, "enter": 0x0D, "return": 0x0D,
+        "tab": 0x09, "backspace": 0x08, "delete": 0x2E, "insert": 0x2D,
+        "home": 0x24, "end": 0x23, "page_up": 0x21, "page_down": 0x22,
+        "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+        "pause": 0x13, "caps_lock": 0x14, "num_lock": 0x90, "scroll_lock": 0x91,
+        "print_screen": 0x2C,
+        "ctrl": 0x11, "ctrl_l": 0xA2, "ctrl_r": 0xA3,
+        "alt": 0x12, "alt_l": 0xA4, "alt_r": 0xA5, "alt_gr": 0xA5,
+        "shift": 0x10, "shift_l": 0xA0, "shift_r": 0xA1,
+        "+": 0x6B, "add": 0x6B, "-": 0x6D, "subtract": 0x6D,
+        "*": 0x6A, "multiply": 0x6A, "/": 0x6F, "divide": 0x6F,
+        "`": 0xC0, "~": 0xC0, "=": 0xBB, "[": 0xDB, "]": 0xDD,
+        "\\": 0xDC, ";": 0xBA, "'": 0xDE, ",": 0xBC, ".": 0xBE,
+    }
+
+    def __init__(self, app_config, on_toggle_callback):
+        super().__init__(name="Win32HotkeyPoller", daemon=True)
+        self.app_config = app_config
+        self.on_toggle_callback = on_toggle_callback
+        self._stop_event = threading.Event()
+        self.user32 = ctypes.windll.user32
+        self.user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        self.user32.GetAsyncKeyState.restype = ctypes.c_short
+        self.user32.VkKeyScanW.argtypes = [ctypes.c_wchar]
+        self.user32.VkKeyScanW.restype = ctypes.c_short
+
+    def _resolve_vk_codes(self, key_str: str):
+        """설정된 단축키 문자열을 Win32 가상 키 코드(VK) 목록으로 변환"""
+        if not key_str:
+            return [0x7B]  # 기본 F12
+        k = key_str.strip().lower()
+        if k == "+":
+            return [0x6B, 0xBB]  # 넘버패드 + 및 일반 + 모두 지원
+        if k == "-":
+            return [0x6D, 0xBD]
+        if k in self._SPECIAL_VK_MAP:
+            return [self._SPECIAL_VK_MAP[k]]
+        if len(k) == 1:
+            if "a" <= k <= "z":
+                return [ord(k.upper())]
+            if "0" <= k <= "9":
+                return [ord(k), 0x60 + int(k)]
+            vk_scan = self.user32.VkKeyScanW(k)
+            if vk_scan != -1:
+                return [vk_scan & 0xFF]
+        return [0x7B]
+
+    def stop(self):
+        self._stop_event.set()
+
+    def run(self):
+        was_pressed = False
+        last_key_str = None
+        vk_codes = [0x7B]
+
+        while not self._stop_event.is_set():
+            try:
+                cur_key_str = str(self.app_config.get("tracking_toggle_key", "f12")).lower()
+                if cur_key_str != last_key_str:
+                    last_key_str = cur_key_str
+                    vk_codes = self._resolve_vk_codes(cur_key_str)
+                    was_pressed = False
+
+                is_pressed = any((self.user32.GetAsyncKeyState(vk) & 0x8000) != 0 for vk in vk_codes)
+                if is_pressed and not was_pressed:
+                    was_pressed = True
+                    self.on_toggle_callback()
+                elif not is_pressed:
+                    was_pressed = False
+            except Exception:
+                pass
+            self._stop_event.wait(0.025)
+
+
+# 초고속 무중단 네이티브 마우스 컨트롤러 초기화
 mouse = NativeMouseController()
 
+
 def main():
+    # 0. 프로세스 우선순위를 HIGH_PRIORITY_CLASS로 즉시 격상 (타 앱 CPU 100% 폭주 시에도 커서 절대 무중단)
+    config.elevate_process_priority()
+
     app = QApplication(sys.argv)
-    
+
     # 1. 설정 로드
     app_config = config.load_config()
-    
+
     # 2. GUI 및 트래커 변수 선언
-    tracker = None
+    tracker_lock = threading.Lock()
+    tracker_ref = [None]
     gui = None
 
     last_gui_render_time = 0.0
@@ -227,11 +301,8 @@ def main():
         if getattr(gui, '_is_frame_busy', False):
             return
 
-        # [최적화 2] 화면 표시용 프리뷰 FPS 다이어트:
-        # 마우스 추적/이동은 FaceTracker 백그라운드 스레드에서 30 FPS 원본 속도로 초고속 반응하되,
-        # 사람 눈으로 확인하는 화면 미리보기는 약 18 FPS(약 0.055초 간격)로 조절하여
-        # 메인 UI 스레드의 비디오 컬러 변환, QPixmap 복사 및 스케일링 CPU 부하를 절반으로 절감합니다.
-        now_t = time.time()
+        # 화면 표시용 프리뷰 FPS 다이어트 (~18 FPS)
+        now_t = time.monotonic()
         if now_t - last_gui_render_time < 0.055:
             return
         last_gui_render_time = now_t
@@ -241,7 +312,7 @@ def main():
             h_f, w_f, ch = rgb_frame.shape
             bytes_per_line = ch * w_f
             q_img = QImage(rgb_frame.data, w_f, h_f, bytes_per_line, QImage.Format.Format_RGB888).copy()
-            
+
             gui.frame_received_signal.emit(q_img, tracking_enabled, nose_x or 0, nose_y or 0, fps, w, h)
         except Exception:
             pass
@@ -260,116 +331,101 @@ def main():
             on_move_callback=on_move_callback
         )
 
-    tracker = create_tracker()
-    
+    tracker_ref[0] = create_tracker()
+
     # 5. PySide6 GUI 초기화 및 표시
-    gui = FaceTrackerGUI(app_config, tracker)
+    gui = FaceTrackerGUI(app_config, tracker_ref[0])
     gui.show()
-    
-    # 6. 전역 핫키(F12) 리스너 등록
-    def on_key_press(key):
+
+    # 6. 무훅(Hookless) 전역 단축키 감지기 시작 (pynput WH_KEYBOARD_LL 완전 제거)
+    def on_toggle_hotkey():
         try:
-            toggle_key_str = app_config.get("tracking_toggle_key", "f12").lower()
-            
-            key_name = ""
-            if hasattr(key, 'name') and key.name:
-                key_name = key.name.lower()
-            elif hasattr(key, 'char') and key.char:
-                key_name = key.char.lower()
-                
-            if key_name == toggle_key_str and tracker:
-                new_state = not tracker.tracking_enabled
-                tracker.set_tracking(new_state)
-                gui.tracking_toggled_signal.emit(new_state)
+            if gui and getattr(gui, "is_recording_hotkey", False):
+                return
+            with tracker_lock:
+                cur_tracker = tracker_ref[0]
+                if cur_tracker:
+                    new_state = not cur_tracker.tracking_enabled
+                    cur_tracker.set_tracking(new_state)
+                    if gui:
+                        gui.tracking_toggled_signal.emit(new_state)
         except Exception:
             pass
 
-    listener = keyboard.Listener(on_press=on_key_press)
-    listener.daemon = True
-    listener.start()
-    
-    # 7. 자가 치유 워치독(Self-Healing Watchdog) 및 메모리 최적화 타이머 등록 (1초 주기)
-    # 트래커 스레드가 비정상 사망하거나 카메라가 4초 이상 멈추면 자동으로 재기동하여 절대 멈추지 않음!
+    hotkey_poller = Win32HotkeyPoller(app_config, on_toggle_hotkey)
+    hotkey_poller.start()
+
+    # 7. GUI 이벤트 루프와 100% 독립된 자가 치유 워치독 데몬 스레드
+    #    Qt 메인 UI가 혹시 일시적으로 바쁘더라도 백그라운드에서 트래커 생존을 독자 감시·복구합니다.
+    watchdog_stop_event = threading.Event()
     app_start_time = time.time()
-    is_recovering = False
-    mem_trim_tick = 0
 
-    def watchdog_check():
-        nonlocal tracker, is_recovering, mem_trim_tick
-        if not tracker or is_recovering:
-            return
-        
-        now = time.time()
-        # 30초마다 Windows 작업 세트(Working Set) 메모리를 트림하여 장시간 실행 시에도 점유율 극소화 유지
-        mem_trim_tick += 1
-        if mem_trim_tick >= 30:
-            mem_trim_tick = 0
-            config.trim_process_memory()
+    def watchdog_loop():
+        while not watchdog_stop_event.wait(1.0):
+            try:
+                now = time.time()
+                # 앱 실행 초기 6초는 카메라 하드웨어 초기화 및 해상도 협상 시간이므로 유예
+                if now - app_start_time < 6.0:
+                    continue
 
-        # 앱 실행 초기 6초는 카메라 하드웨어 초기화 및 해상도 협상 시간이므로 워치독 유예
-        if now - app_start_time < 6.0:
-            return
-        
-        # 트래커가 작동 중인데 스레드가 죽었거나, 마지막 프레임 이후 4초 이상 먹통인 경우
-        if tracker.running:
-            is_dead = not tracker.is_alive()
-            is_hung = (now - getattr(tracker, 'last_heartbeat', now)) > 4.0
-            
-            if is_dead or is_hung:
-                is_recovering = True
-                print(f"[워치독] 카메라 또는 추적 스레드 멈춤 감지 (사망: {is_dead}, 멈춤: {is_hung}). 안전한 자동 복구를 시작합니다...")
-                old_enabled = getattr(tracker, 'tracking_enabled', False)
-                try:
-                    old_tracker = tracker
-                    old_tracker.stop_tracker()
-                    if old_tracker.cap and old_tracker.cap.isOpened():
-                        old_tracker.cap.release()
-                    # 이전 스레드가 완전히 종료될 때까지 대기 (장치 충돌 및 마우스 중복 입력 100% 방지)
-                    if old_tracker.is_alive():
-                        old_tracker.join(timeout=1.0)
-                except Exception as e:
-                    print(f"[워치독] 기존 트래커 해제 예외: {e}")
-                
-                # 새 트래커 생성 및 재시작
-                tracker = create_tracker()
-                gui.tracker = tracker
-                tracker.set_tracking(old_enabled)
-                tracker.start_tracker()
-                is_recovering = False
-                print("[워치독] 자가 치유 완료! 마우스 및 카메라가 정상 복구되었습니다.")
+                with tracker_lock:
+                    cur_tracker = tracker_ref[0]
+                    if not cur_tracker or not cur_tracker.running:
+                        continue
 
-    watchdog_timer = QTimer()
-    watchdog_timer.timeout.connect(watchdog_check)
-    watchdog_timer.start(1000)  # 1초마다 감시
-    
+                    is_dead = not cur_tracker.is_alive()
+                    is_hung = (now - getattr(cur_tracker, 'last_heartbeat', now)) > 4.0
+
+                    if is_dead or is_hung:
+                        print(f"[워치독] 카메라 또는 추적 스레드 멈춤 감지 (사망: {is_dead}, 멈춤: {is_hung}). 안전한 자동 복구를 시작합니다...")
+                        old_enabled = getattr(cur_tracker, 'tracking_enabled', False)
+                        try:
+                            cur_tracker.stop_tracker()
+                            if cur_tracker.cap and cur_tracker.cap.isOpened():
+                                cur_tracker.cap.release()
+                            if cur_tracker.is_alive():
+                                cur_tracker.join(timeout=1.0)
+                        except Exception as e:
+                            print(f"[워치독] 기존 트래커 해제 예외: {e}")
+
+                        new_tracker = create_tracker()
+                        tracker_ref[0] = new_tracker
+                        if gui:
+                            gui.tracker = new_tracker
+                        new_tracker.set_tracking(old_enabled)
+                        new_tracker.start_tracker()
+                        print("[워치독] 자가 치유 완료! 마우스 및 카메라가 정상 복구되었습니다.")
+            except Exception as we:
+                print(f"[워치독 예외 격리]: {we}")
+
+    watchdog_thread = threading.Thread(target=watchdog_loop, name="TrackerWatchdog", daemon=True)
+    watchdog_thread.start()
+
     # 8. 애플리케이션 종료 시 하드웨어 자원 완전 해제 훅 등록
     def clean_up():
         try:
+            watchdog_stop_event.set()
+            if hotkey_poller and hotkey_poller.is_alive():
+                hotkey_poller.stop()
             if gui and gui.config.get("close_clickbar_on_exit", True):
                 gui._terminate_click_bar()
-            if watchdog_timer:
-                watchdog_timer.stop()
-            if listener and listener.is_alive():
-                listener.stop()
-            if tracker:
-                tracker.stop_tracker()
-                if tracker.cap and tracker.cap.isOpened():
-                    tracker.cap.release()
-            config.trim_process_memory()
+            with tracker_lock:
+                cur_tracker = tracker_ref[0]
+                if cur_tracker:
+                    cur_tracker.stop_tracker()
+                    if cur_tracker.cap and cur_tracker.cap.isOpened():
+                        cur_tracker.cap.release()
         except Exception:
             pass
 
     app.aboutToQuit.connect(clean_up)
-    
+
     # 트래커 백그라운드 스레드 시작
-    tracker.start_tracker()
-    
-    # 9. 초기 구동 직후 메모리 최적화:
-    # 카메라 연결 및 UI 초기 렌더링 완료 후 2.5초 시점에 초기 작업 세트 메모리를 즉시 OS에 반환 (150MB+ -> 수십 MB 절감)
-    QTimer.singleShot(2500, config.trim_process_memory)
+    tracker_ref[0].start_tracker()
 
     # Qt 메인 이벤트 루프 시작
     sys.exit(app.exec())
+
 
 if __name__ == "__main__":
     exe_name = os.path.basename(sys.argv[0]).lower()

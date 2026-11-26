@@ -18,6 +18,9 @@ from pynput import keyboard  # type: ignore
 REG_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 REG_APP_NAME = "FaceTracker"
 OLD_REG_APP_NAME = "EnableViaCam_FaceTracker"
+TASK_SCHEDULER_NAME = "FaceTracker_AutoStart_Elevated"
+CLICKBAR_MUTEX_NAME = "Local\\FaceTracker_ClickBar_SingleInstance_Mutex"
+CLICKBAR_SHUTDOWN_EVENT_NAME = "Local\\FaceTracker_ClickBar_Shutdown_Event"
 
 def is_standalone_exe() -> bool:
     """현재 프로세스가 Nuitka/PyInstaller 등으로 컴파일된 독립 실행 파일인지 여부"""
@@ -26,22 +29,40 @@ def is_standalone_exe() -> bool:
     exe_name = os.path.basename(sys.executable).lower()
     return not exe_name.startswith("python")
 
-def get_expected_auto_start_cmd() -> str:
-    """현재 실행 파일 기준 등록되어야 할 올바른 명령줄 반환"""
+def get_auto_start_target():
+    """현재 실행 파일 기준 (실행 경로, 인자 문자열, 작업 폴더) 반환"""
     base_dir = config.get_base_dir()
     if is_standalone_exe():
         exe_file = os.path.join(base_dir, "FaceTracker.exe")
         target_exe = exe_file if os.path.exists(exe_file) else os.path.abspath(sys.executable)
-        return f'"{target_exe}"'
+        return target_exe, "", base_dir
     else:
         main_py = os.path.abspath(os.path.join(base_dir, "main.py"))
         py_dir = os.path.dirname(sys.executable)
         pyw = os.path.join(py_dir, "pythonw.exe")
         exe_to_use = pyw if os.path.exists(pyw) else sys.executable
-        return f'"{exe_to_use}" "{main_py}"'
+        return exe_to_use, f'"{main_py}"', base_dir
 
-def is_auto_start_windows_registered() -> bool:
-    """Windows 시작 프로그램 레지스트리에 등록되어 있는지 검사"""
+def get_expected_auto_start_cmd() -> str:
+    """현재 실행 파일 기준 등록되어야 할 올바른 명령줄 반환"""
+    exe_path, args, _ = get_auto_start_target()
+    return f'"{exe_path}" {args}'.strip()
+
+def _cleanup_legacy_registry_run():
+    """과거 레지스트리 Run 항목 제거 (작업 스케줄러와의 중복 실행 원천 차단)"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            for name in (REG_APP_NAME, OLD_REG_APP_NAME):
+                try:
+                    winreg.DeleteValue(key, name)
+                except FileNotFoundError:
+                    pass
+    except Exception:
+        pass
+
+def _is_legacy_registry_registered() -> bool:
+    """과거 레지스트리 Run 항목 존재 여부"""
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_RUN_KEY, 0, winreg.KEY_READ) as key:
@@ -56,30 +77,258 @@ def is_auto_start_windows_registered() -> bool:
     except Exception:
         return False
 
-def set_auto_start_windows(enable: bool) -> bool:
-    """Windows 시작 프로그램 레지스트리(HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run) 등록 또는 삭제"""
+def is_task_scheduler_registered() -> bool:
+    """Windows 작업 스케줄러에 최고 수준 권한 자동 실행 작업이 등록되어 있는지 확인"""
+    if sys.platform != "win32":
+        return False
     try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-            if enable:
-                cmd = get_expected_auto_start_cmd()
-                winreg.SetValueEx(key, REG_APP_NAME, 0, winreg.REG_SZ, cmd)
-                # 이전 등록 키가 남아있으면 정리
-                try:
-                    winreg.DeleteValue(key, OLD_REG_APP_NAME)
-                except FileNotFoundError:
-                    pass
-                print(f"[FaceTracker] 윈도우 시작 프로그램 레지스트리 등록 완료: {cmd}")
-            else:
-                for name in (REG_APP_NAME, OLD_REG_APP_NAME):
-                    try:
-                        winreg.DeleteValue(key, name)
-                    except FileNotFoundError:
-                        pass
-                print("[FaceTracker] 윈도우 시작 프로그램 레지스트리 삭제 완료")
+        flags = subprocess.CREATE_NO_WINDOW
+        res = subprocess.run(
+            ["schtasks.exe", "/Query", "/TN", TASK_SCHEDULER_NAME],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            creationflags=flags
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+def is_auto_start_windows_registered() -> bool:
+    """Windows 시작 프로그램(작업 스케줄러 최고 권한 작업 또는 기존 레지스트리) 등록 여부 검사"""
+    return is_task_scheduler_registered() or _is_legacy_registry_registered()
+
+def _build_task_scheduler_xml(exe_path: str, args: str, working_dir: str) -> str:
+    """부팅/로그온 시 UAC 팝업 없이 최고 권한(High Integrity)으로 실행되는 작업 스케줄러 XML 생성"""
+    from xml.sax.saxutils import escape
+    args_xml = f"      <Arguments>{escape(args)}</Arguments>\n" if args else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        '  <RegistrationInfo>\n'
+        '    <Description>FaceTracker Assistive Head Mouse (UIPI-Safe Elevated Auto-Start)</Description>\n'
+        '  </RegistrationInfo>\n'
+        '  <Triggers>\n'
+        '    <LogonTrigger>\n'
+        '      <Enabled>true</Enabled>\n'
+        '    </LogonTrigger>\n'
+        '  </Triggers>\n'
+        '  <Principals>\n'
+        '    <Principal id="Author">\n'
+        '      <LogonType>InteractiveToken</LogonType>\n'
+        '      <RunLevel>HighestAvailable</RunLevel>\n'
+        '    </Principal>\n'
+        '  </Principals>\n'
+        '  <Settings>\n'
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n'
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n'
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n'
+        '    <AllowHardTerminate>true</AllowHardTerminate>\n'
+        '    <StartWhenAvailable>true</StartWhenAvailable>\n'
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n'
+        '    <IdleSettings>\n'
+        '      <StopOnIdleEnd>false</StopOnIdleEnd>\n'
+        '      <RestartOnIdle>false</RestartOnIdle>\n'
+        '    </IdleSettings>\n'
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>\n'
+        '    <Enabled>true</Enabled>\n'
+        '    <Hidden>false</Hidden>\n'
+        '    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n'
+        '    <WakeToRun>false</WakeToRun>\n'
+        '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n'
+        '    <Priority>4</Priority>\n'
+        '  </Settings>\n'
+        '  <Actions Context="Author">\n'
+        '    <Exec>\n'
+        f'      <Command>{escape(exe_path)}</Command>\n'
+        f'{args_xml}'
+        f'      <WorkingDirectory>{escape(working_dir)}</WorkingDirectory>\n'
+        '    </Exec>\n'
+        '  </Actions>\n'
+        '</Task>\n'
+    )
+
+def _run_schtasks_elevated(params: str) -> bool:
+    """비관리자 상태에서 1회 UAC 승인을 거쳐 schtasks.exe 실행 후 완료 대기"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class SHELLEXECUTEINFOW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("fMask", wintypes.ULONG),
+                ("hwnd", wintypes.HWND),
+                ("lpVerb", wintypes.LPCWSTR),
+                ("lpFile", wintypes.LPCWSTR),
+                ("lpParameters", wintypes.LPCWSTR),
+                ("lpDirectory", wintypes.LPCWSTR),
+                ("nShow", ctypes.c_int),
+                ("hInstApp", wintypes.HINSTANCE),
+                ("lpIDList", ctypes.c_void_p),
+                ("lpClass", wintypes.LPCWSTR),
+                ("hkeyClass", wintypes.HKEY),
+                ("dwHotKey", wintypes.DWORD),
+                ("hIconOrMonitor", wintypes.HANDLE),
+                ("hProcess", wintypes.HANDLE),
+            ]
+
+        SEE_MASK_NOCLOSEPROCESS = 0x00000040
+        sei = SHELLEXECUTEINFOW()
+        sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS
+        sei.lpVerb = "runas"
+        sei.lpFile = "schtasks.exe"
+        sei.lpParameters = params
+        sei.nShow = 0  # SW_HIDE
+
+        if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)):
+            return False
+        if sei.hProcess:
+            ctypes.windll.kernel32.WaitForSingleObject(sei.hProcess, 15000)
+            exit_code = wintypes.DWORD(1)
+            ctypes.windll.kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(exit_code))
+            ctypes.windll.kernel32.CloseHandle(sei.hProcess)
+            return exit_code.value == 0
         return True
     except Exception as e:
-        print(f"[시작프로그램 레지스트리 오류]: {e}")
+        print(f"[작업 스케줄러 승격 실행 예외]: {e}")
+        return False
+
+def set_auto_start_windows(enable: bool, allow_uac_prompt: bool = True) -> bool:
+    """
+    Windows 작업 스케줄러(Task Scheduler)에 최고 수준 권한(HighestAvailable)으로 자동 실행 등록/삭제.
+    - 부팅/로그온 시 UAC 팝업 없이 자동으로 High Integrity(관리자 권한)로 실행되어
+      응답 없음 모달 창(WerFault.exe) 및 작업 관리자 위에서도 UIPI에 막히지 않습니다.
+    """
+    if sys.platform != "win32":
+        return False
+
+    import tempfile
+    flags = subprocess.CREATE_NO_WINDOW
+    is_admin = config.is_running_as_admin()
+
+    try:
+        # 과거 레지스트리 Run 항목은 항상 정리하여 중복 실행 방지
+        _cleanup_legacy_registry_run()
+
+        if enable:
+            exe_path, args, working_dir = get_auto_start_target()
+            xml_content = _build_task_scheduler_xml(exe_path, args, working_dir)
+            xml_path = os.path.join(tempfile.gettempdir(), "facetracker_autostart_task.xml")
+            with open(xml_path, "w", encoding="utf-16") as f:
+                f.write(xml_content)
+
+            try:
+                if is_admin:
+                    res = subprocess.run(
+                        ["schtasks.exe", "/Create", "/TN", TASK_SCHEDULER_NAME, "/XML", xml_path, "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        timeout=8.0,
+                        creationflags=flags
+                    )
+                    ok = (res.returncode == 0)
+                elif allow_uac_prompt:
+                    params = f'/Create /TN "{TASK_SCHEDULER_NAME}" /XML "{xml_path}" /F'
+                    ok = _run_schtasks_elevated(params)
+                else:
+                    ok = False
+            finally:
+                try:
+                    if os.path.exists(xml_path):
+                        os.remove(xml_path)
+                except Exception:
+                    pass
+
+            if ok:
+                print(f"[FaceTracker] 작업 스케줄러 최고 권한 자동 실행 등록 완료: {exe_path}")
+                return True
+
+            # UAC 취소 등으로 작업 스케줄러 등록 실패 시 일반 레지스트리 등록으로 안전 폴백하지 않고 False 반환
+            print("[FaceTracker] 작업 스케줄러 최고 권한 자동 실행 등록이 취소되었거나 실패했습니다.")
+            return False
+        else:
+            if not is_task_scheduler_registered():
+                print("[FaceTracker] 윈도우 시작 시 자동 실행 해제 완료")
+                return True
+            if is_admin:
+                res = subprocess.run(
+                    ["schtasks.exe", "/Delete", "/TN", TASK_SCHEDULER_NAME, "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8.0,
+                    creationflags=flags
+                )
+                ok = (res.returncode == 0)
+            elif allow_uac_prompt:
+                params = f'/Delete /TN "{TASK_SCHEDULER_NAME}" /F'
+                ok = _run_schtasks_elevated(params)
+            else:
+                ok = False
+            if ok:
+                print("[FaceTracker] 작업 스케줄러 자동 실행 해제 완료")
+            return ok
+    except Exception as e:
+        print(f"[시작프로그램 작업 스케줄러 오류]: {e}")
+        return False
+
+def launch_elevated_instance() -> bool:
+    """현재 FaceTracker를 관리자 권한(High Integrity)으로 즉시 새 인스턴스 실행"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        exe_path, args, working_dir = get_auto_start_target()
+        ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe_path, args, working_dir, 1)
+        return ret > 32
+    except Exception as e:
+        print(f"[FaceTracker] 관리자 권한 재실행 오류: {e}")
+        return False
+
+def _is_click_bar_mutex_alive() -> bool:
+    """FindWindowW 창 순회 없이 커널 Mutex 존재 여부만으로 ClickBar 실행 상태를 0ms 비블로킹 확인"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        SYNCHRONIZE = 0x00100000
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        h_mutex = kernel32.OpenMutexW(SYNCHRONIZE, False, CLICKBAR_MUTEX_NAME)
+        if h_mutex:
+            kernel32.CloseHandle(h_mutex)
+            return True
+        return False
+    except Exception:
+        return False
+
+def _signal_click_bar_shutdown() -> bool:
+    """FindWindowW 없이 커널 Event 신호를 보내 실행 중인 ClickBar가 안전하게 스스로 종료되도록 요청"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        EVENT_MODIFY_STATE = 0x0002
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        h_ev = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, CLICKBAR_SHUTDOWN_EVENT_NAME)
+        if h_ev:
+            kernel32.SetEvent(h_ev)
+            kernel32.CloseHandle(h_ev)
+            return True
+        return False
+    except Exception:
         return False
 
 class DarkInputDialog(QDialog):
@@ -686,9 +935,10 @@ class FaceTrackerGUI(QWidget):
                     print("[FaceTracker] '앱 실행 시 추적기 실행' 설정에 따라 코끝 추적이 자동 시작되었습니다.")
             QTimer.singleShot(600, _auto_start_tracking)
 
-        # 설정에 'auto_start_windows'가 켜져 있으면 시작 프로그램 레지스트리 경로가 항상 최신 exe 위치와 일치하도록 보장 동기화
-        if self.config.get("auto_start_windows", False):
-            set_auto_start_windows(True)
+        # 설정에 'auto_start_windows'가 켜져 있고 이미 관리자 권한으로 실행 중인 경우에만
+        # 작업 스케줄러 경로를 무팝업으로 자동 최신화 동기화 (일반 권한 실행 시 불필요한 UAC 팝업 방지)
+        if self.config.get("auto_start_windows", False) and config.is_running_as_admin():
+            set_auto_start_windows(True, allow_uac_prompt=False)
 
     def _detect_camera_names(self):
         """QMediaDevices 및 Windows PnP 쿼리로 실제 카메라 하드웨어 이름과 DirectShow 인덱스를 100% 매핑"""
@@ -1010,10 +1260,14 @@ class FaceTrackerGUI(QWidget):
             }
         """
 
-        # 1) 윈도우 시작 시 실행하기 (아이콘 제거, 순수 텍스트)
-        self.auto_start_win_chk = QCheckBox("윈도우 시작 시 실행하기")
+        # 1) 윈도우 시작 시 실행하기 (작업 스케줄러 최고 권한 자동 등록 - 부팅 시 UAC 팝업 없음)
+        self.auto_start_win_chk = QCheckBox("윈도우 시작 시 실행하기 (최고 권한 자동 실행)")
         self.auto_start_win_chk.setCursor(Qt.CursorShape.PointingHandCursor)
         self.auto_start_win_chk.setStyleSheet(chk_style)
+        self.auto_start_win_chk.setToolTip(
+            "Windows 작업 스케줄러에 최고 수준 권한으로 등록하여,\n"
+            "부팅 시 UAC 팝업 없이 자동으로 응답 없음 모달/작업 관리자 위에서도 무중단 동작합니다."
+        )
         reg_active = is_auto_start_windows_registered()
         cfg_active = self.config.get("auto_start_windows", False)
         self.auto_start_win_chk.setChecked(reg_active or cfg_active)
@@ -1045,6 +1299,30 @@ class FaceTrackerGUI(QWidget):
         chk_grid.addWidget(self.close_clickbar_on_exit_chk, 1, 1)
 
         sc_layout.addLayout(chk_grid)
+
+        # UIPI 시스템 권한 보호 상태 표시 및 원클릭 승격 바
+        uipi_row = QHBoxLayout()
+        uipi_row.setSpacing(10)
+        if config.is_running_as_admin():
+            uipi_lbl = QLabel("🛡️ 시스템 권한 보호 활성 (관리자 권한 · 응답 없음 모달/작업 관리자 위에서도 무중단 동작)")
+            uipi_lbl.setStyleSheet(
+                "color: #34D399; background-color: #064E3B; border: 1px solid #10B981; "
+                "border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 700;"
+            )
+            uipi_row.addWidget(uipi_lbl, 1)
+        else:
+            uipi_lbl = QLabel("⚠️ 일반 권한 실행 중 (응답 없음 모달/관리자 창에서 OS가 커서를 차단할 수 있음)")
+            uipi_lbl.setStyleSheet(
+                "color: #FCD34D; background-color: #451A03; border: 1px solid #D97706; "
+                "border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 700;"
+            )
+            elevate_btn = QPushButton("🛡️ 관리자 권한으로 재시작")
+            elevate_btn.setProperty("class", "PrimaryActionBtn")
+            elevate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            elevate_btn.clicked.connect(self._on_relaunch_as_admin)
+            uipi_row.addWidget(uipi_lbl, 1)
+            uipi_row.addWidget(elevate_btn)
+        sc_layout.addLayout(uipi_row)
 
         c_layout.addWidget(startup_card)
 
@@ -1641,14 +1919,26 @@ class FaceTrackerGUI(QWidget):
             self.tracker.yunet_filter._build_accel_array()
 
     def _on_auto_start_win_toggled(self, checked):
-        """윈도우 시작 시 자동 실행 토글 및 레지스트리 동기화"""
-        self.config["auto_start_windows"] = checked
-        config.save_config(self.config)
-        success = set_auto_start_windows(checked)
+        """윈도우 시작 시 최고 권한 자동 실행 토글 및 작업 스케줄러 동기화"""
+        success = set_auto_start_windows(checked, allow_uac_prompt=True)
         if success:
-            print(f"[FaceTracker] 윈도우 시작 시 실행 설정이 {'등록' if checked else '해제'}되었습니다.")
+            self.config["auto_start_windows"] = checked
+            config.save_config(self.config)
+            print(f"[FaceTracker] 윈도우 시작 시 최고 권한 실행 설정이 {'등록' if checked else '해제'}되었습니다.")
         else:
-            print(f"[FaceTracker] 윈도우 시작 시 실행 설정 변경 실패")
+            # UAC 승인 취소 등 실패 시 체크박스 상태를 원복하여 실제 OS 상태와 일치시킴
+            self.auto_start_win_chk.blockSignals(True)
+            self.auto_start_win_chk.setChecked(not checked)
+            self.auto_start_win_chk.blockSignals(False)
+            print("[FaceTracker] 윈도우 시작 시 실행 설정 변경이 취소되었거나 실패했습니다.")
+
+    def _on_relaunch_as_admin(self):
+        """현재 실행 중인 일반 권한 인스턴스를 관리자 권한(UIPI 돌파)으로 즉시 재시작"""
+        if launch_elevated_instance():
+            # 새 관리자 권한 인스턴스가 카메라와 클릭바를 깨끗하게 점유하도록 현재 창 종료
+            self.close()
+        else:
+            self._show_dark_warning("안내", "관리자 권한 승인이 취소되어 현재 권한으로 계속 실행합니다.")
 
     def _restart_camera(self):
         if self.tracker:
@@ -1686,22 +1976,14 @@ class FaceTrackerGUI(QWidget):
         self.key_listener.start()
 
     # ========================================================
-    # 머무름 클릭 바(Click Bar) 수명주기 관리
+    # 머무름 클릭 바(Click Bar) 수명주기 관리 (FindWindowW 완전 배제 · 커널 동기화)
     # ========================================================
     def _launch_click_bar(self):
-        # 이미 클릭바 창이 떠 있거나 프로세스가 살아있으면 중복 실행 방지
-        import ctypes
-        user32 = ctypes.windll.user32
-        existing_hwnd = user32.FindWindowW(None, "ClickBar")
-        if not existing_hwnd:
-            existing_hwnd = user32.FindWindowW(None, "Enable Viacam - ClickBar")
-        if existing_hwnd:
-            user32.ShowWindow(existing_hwnd, 9)  # SW_RESTORE
-            user32.SetForegroundWindow(existing_hwnd)
-            return
-
+        # 1. 직속 자식 프로세스 또는 커널 Mutex로 중복 실행 여부 0ms 비블로킹 확인 (FindWindowW 완전 제거)
         if self.click_bar_process is not None and self.click_bar_process.poll() is None:
-            return  # 이미 프로세스 실행 중
+            return
+        if _is_click_bar_mutex_alive():
+            return
         
         base_dir = config.get_base_dir()
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
@@ -1709,6 +1991,7 @@ class FaceTrackerGUI(QWidget):
         try:
             # 1. 배포 환경 최우선: FaceTracker.exe 자체 인자 호출 (--click-bar)
             #    중계 런처를 거치지 않고 직접 직속 자식 프로세스로 띄워 1:1 프로세스 라이프사이클 제어
+            #    (부모 FaceTracker가 관리자 권한이면 자식 ClickBar도 자동으로 관리자 권한 상속)
             ft_exe = os.path.join(base_dir, "FaceTracker.exe")
             if os.path.exists(ft_exe):
                 self.click_bar_process = subprocess.Popen(
@@ -1771,59 +2054,32 @@ class FaceTrackerGUI(QWidget):
             print(f"[FaceTracker] 클릭바 실행 실패: {e}")
 
     def _terminate_click_bar(self):
-        """체크 해제 시 실행 중인 클릭바 프로세스 및 창을 즉시 완벽하게 종료"""
+        """FindWindowW 창 순회 없이 커널 Event 신호 및 자식 프로세스 핸들로 클릭바를 즉시 안전 종료"""
         import ctypes
         user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        WM_CLOSE = 0x0010
-        PROCESS_TERMINATE = 0x0001
         MOUSEEVENTF_LEFTUP = 0x0004
         MOUSEEVENTF_RIGHTUP = 0x0010
 
-        # 마우스 드래그 잠금 해제 (클릭바 비정상 종료 시 마우스 좌/우클릭이 눌린 채 고착되는 현상 100% 방지)
+        # 마우스 드래그 잠금 해제 (클릭바 종료 시 마우스 좌/우클릭 고착 방지)
         try:
             user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
             user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
         except Exception:
             pass
 
-        # 1. 실행 중인 클릭바 창에 Win32 WM_CLOSE 메시지 전송 (정상적이고 안전한 종료 유도)
-        try:
-            for title in ["ClickBar", "Enable Viacam - ClickBar"]:
-                hwnd = user32.FindWindowW(None, title)
-                if hwnd:
-                    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-        except Exception:
-            pass
+        # 1. 커널 Event 신호로 정상 종료 유도 (외부 단독 실행된 ClickBar 포함, FindWindowW 0회 호출)
+        _signal_click_bar_shutdown()
 
-        # 2. 관리 중인 서브프로세스 핸들이 있는 경우 대기 후 종료 (외부 taskkill.exe 호출 배제)
-        #    * 중요: Windows 시스템 종료(Shutdown) 시 외부 프로세스(taskkill.exe)를 실행하면
-        #      세션 종료 상태로 인해 DLL 초기화 실패(0xc0000142) 오류창이 발생하므로
-        #      외부 바이너리 호출을 일절 배제하고 순수 커널 API(TerminateProcess)만을 사용하여 0.001초 만에 안전 종료합니다.
+        # 2. 관리 중인 직속 서브프로세스 핸들 대기 후 필요 시 즉시 종료
         if self.click_bar_process is not None:
             try:
-                self.click_bar_process.wait(timeout=0.2)
+                self.click_bar_process.wait(timeout=0.35)
             except Exception:
                 try:
                     self.click_bar_process.kill()
                 except Exception:
                     pass
             self.click_bar_process = None
-
-        # 3. 만약 외부에서 단독 실행된 잔여 창이 여전히 남아있다면 강제 정리
-        try:
-            for title in ["ClickBar", "Enable Viacam - ClickBar"]:
-                hwnd = user32.FindWindowW(None, title)
-                if hwnd:
-                    pid = ctypes.c_ulong()
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                    if pid.value > 0:
-                        h_proc = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid.value)
-                        if h_proc:
-                            kernel32.TerminateProcess(h_proc, 0)
-                            kernel32.CloseHandle(h_proc)
-        except Exception:
-            pass
 
         print("[FaceTracker] 머무름 클릭 바(Click Bar)가 완벽하게 종료되었습니다.")
 
@@ -1853,28 +2109,15 @@ class FaceTrackerGUI(QWidget):
             self._terminate_click_bar()
 
     def _check_click_bar_status(self):
-        """외부에서 클릭바 창이 닫히거나 무응답(Hang/Freeze) 상태일 때 감지 및 안전 복구"""
-        import ctypes
-        user32 = ctypes.windll.user32
-        hwnd = user32.FindWindowW(None, "ClickBar")
-        if not hwnd:
-            hwnd = user32.FindWindowW(None, "Enable Viacam - ClickBar")
-
-        # 1. 클릭바 창이 무응답(Hang/Freeze) 상태인지 검사
-        if hwnd and user32.IsHungAppWindow(hwnd):
-            print("[FaceTracker 경고] 머무름 클릭 바(ClickBar) 무응답(Hang) 감지! 마우스 안전 해제 및 프로세스 강제 정리 수행.")
-            self._terminate_click_bar()
-            if hasattr(self, 'click_bar_chk') and self.click_bar_chk.isChecked():
-                self.click_bar_chk.blockSignals(True)
-                self.click_bar_chk.setChecked(False)
-                self.click_bar_chk.blockSignals(False)
-            return
-
-        # 2. 프로세스가 종료되었거나 창이 사라진 경우
+        """
+        FindWindowW 데스크톱 창 순회를 완전히 배제하고,
+        직속 프로세스 핸들(poll) 및 커널 Mutex만으로 0.001ms 비블로킹 상태 동기화.
+        (외부 앱이 응답 없음 상태여도 FaceTracker UI 스레드가 절대 멈추지 않음)
+        """
         is_running = False
         if self.click_bar_process is not None and self.click_bar_process.poll() is None:
             is_running = True
-        elif hwnd:
+        elif _is_click_bar_mutex_alive():
             is_running = True
 
         if not is_running:

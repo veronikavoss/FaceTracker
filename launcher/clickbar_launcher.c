@@ -17,12 +17,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     si.wShowWindow = SW_HIDE;
     ZeroMemory(&pi, sizeof(pi));
 
-    // 0. 단일 인스턴스 가드: 이미 ClickBar 창이 떠 있으면 중복 실행하지 않고 기존 창 활성화 후 즉시 종료
-    HWND existingWnd = FindWindowW(NULL, L"ClickBar");
-    if (!existingWnd) existingWnd = FindWindowW(NULL, L"Enable Viacam - ClickBar");
-    if (existingWnd) {
-        ShowWindow(existingWnd, SW_RESTORE);
-        SetForegroundWindow(existingWnd);
+    // 0. 단일 인스턴스 가드: FindWindowW 대신 커널 Mutex로 0ms 비블로킹 중복 실행 확인
+    HANDLE hExistingMutex = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\FaceTracker_ClickBar_SingleInstance_Mutex");
+    if (hExistingMutex != NULL) {
+        CloseHandle(hExistingMutex);
         return 0;
     }
 
