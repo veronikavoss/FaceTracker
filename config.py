@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import shutil
 
 def get_base_dir():
     """
@@ -19,7 +20,44 @@ def get_base_dir():
     # 3. 개발 중 .py 직접 실행 환경
     return os.path.dirname(os.path.abspath(__file__))
 
-CONFIG_FILE = os.path.join(get_base_dir(), "facetracker_config.json")
+def get_config_dir():
+    """
+    사용자 설정 및 프로필을 영구 보존하는 표준 설정 폴더 반환 (%APPDATA%\\FaceTracker).
+    - 새로 빌드하거나 프로그램을 업데이트해도 사용자 설정값과 프로필이 절대 초기화되지 않습니다.
+    - 실행 폴더에 'portable.flag' 파일이 존재하면 포터블 모드로 실행 폴더를 사용합니다.
+    """
+    base_dir = get_base_dir()
+    if os.path.exists(os.path.join(base_dir, "portable.flag")):
+        return base_dir
+
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        cfg_dir = os.path.join(appdata, "FaceTracker")
+    else:
+        cfg_dir = os.path.join(os.path.expanduser("~"), ".facetracker")
+
+    try:
+        os.makedirs(cfg_dir, exist_ok=True)
+        return cfg_dir
+    except Exception:
+        return base_dir
+
+CONFIG_FILE = os.path.join(get_config_dir(), "facetracker_config.json")
+
+def _migrate_legacy_config_if_needed():
+    """최초 전환 시 기존 실행 폴더(dist/FaceTracker 등)에 있던 설정/프로필을 %APPDATA%\\FaceTracker로 자동 이관"""
+    try:
+        if os.path.exists(CONFIG_FILE):
+            return
+        legacy_file = os.path.join(get_base_dir(), "facetracker_config.json")
+        if os.path.abspath(legacy_file) != os.path.abspath(CONFIG_FILE) and os.path.exists(legacy_file):
+            os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+            shutil.copy2(legacy_file, CONFIG_FILE)
+            print(f"[설정 이관] 기존 설정 및 프로필을 영구 폴더로 안전하게 이관했습니다: {CONFIG_FILE}")
+    except Exception as e:
+        print(f"[설정 이관 경고]: {e}")
+
+_migrate_legacy_config_if_needed()
 
 from typing import Any, Dict
 

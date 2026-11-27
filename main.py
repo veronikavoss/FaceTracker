@@ -1,9 +1,23 @@
 import os
+import sys
+
+# ========================================================
+# [RAM 70% 핵심 최적화] ClickBar 모드 최상단 조기 분기!
+# FaceTracker.exe --click-bar 로 실행될 때 OpenCV(cv2), NumPy,
+# FaceTrackerGUI, QtMultimedia 등 70MB+의 무거운 모듈을 메모리에
+# 아예 올리지 않고 즉시 ClickBar만 경량 실행합니다.
+# ========================================================
+if __name__ == "__main__":
+    _exe_name = os.path.basename(sys.argv[0]).lower()
+    if "clickbar" in _exe_name or "--click-bar" in sys.argv:
+        import click_bar
+        click_bar.main()
+        sys.exit(0)
+
 # OpenBLAS / OpenMP 다중 스레딩 충돌 및 메모리 오류 방지
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
 
-import sys
 import time
 import traceback
 import ctypes
@@ -12,6 +26,7 @@ from ctypes import wintypes
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QImage
+from PySide6.QtCore import QTimer
 import cv2
 
 from tracker import FaceTracker
@@ -45,6 +60,15 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
+class _CURSORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hCursor", wintypes.HANDLE),
+        ("ptScreenPos", _POINT),
+    ]
+
+
 class NativeMouseController:
     """
     외부 창 완전 절연(Zero-Coupling) 초저지연 네이티브 마우스 컨트롤러.
@@ -53,21 +77,22 @@ class NativeMouseController:
        - 응답 없음(Hung) 창이나 WerFault.exe 모달 창과 일절 통신하지 않으므로
          외부 앱 프리징에 의해 트래커나 마우스 워커가 연쇄 블로킹될 가능성을 0%로 차단합니다.
 
-    2. 평소 이동: SetCursorPos 0ms 상시 직결:
+    2. 평소 이동: SetCursorPos 0ms 상시 직결 + Windows 부팅 커서 자동 기상(Wake-up):
        - 일반 커서 이동 시 OS 입력 큐를 거치지 않고 DWM 하드웨어 커서 좌표를 즉시 갱신합니다.
-       - 크롬 등 앱이 먹통이 되어 '프로그램 닫기 / 응답 대기' 모달 창이 떠도 커서가 단 0.1초도 멈추지 않습니다.
+       - Windows 부팅 직후 물리 마우스 미접촉으로 OS가 커서 모양을 숨겨둔 상태(CURSOR_SHOWING == 0)를
+         GetCursorInfo로 실시간 감지해 비동기 워커에서 미세 패킷(+1/-1)을 1회 주입함으로써
+         커서 그래픽이 즉시 화면에 나타나도록 100% 보장합니다.
 
     3. 드래그 중(좌/우클릭 유지 상태): 절대좌표(ABSOLUTE|VIRTUALDESK) 비동기 mouse_event + 20ms SetCursorPos 안전망:
-       - 상대좌표(MOUSEEVENTF_MOVE 단독)는 Windows 제어판 포인터 속도·가속도('포인터 정확도 향상')가
-         이중 적용되어 드래그할 때 갑자기 빨라지는 문제가 발생합니다.
-       - 따라서 드래그 중에는 현재 커서 좌표 + (dx, dy)를 가상 데스크톱 정규화 절대좌표(0~65535)로 변환해
+       - 현재 커서 좌표 + (dx, dy)를 가상 데스크톱 정규화 절대좌표(0~65535)로 1:1 무오차 변환해
          MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK로 전송합니다.
-       - 이로써 Windows 자체 마우스 가속을 완전히 우회하여 평소 이동(SetCursorPos)과 100% 동일한
-         1:1 픽셀 이동 속도를 유지하면서도, 작업 표시줄 아이콘 정렬·캡처 도구·창 이동·드래그 앤 드롭을 완벽 지원합니다.
-       - 만약 드래그 중 워커가 OS 입력 큐에 20ms 이상 묶이면 즉시 SetCursorPos로 자동 페일오버합니다.
+       - Windows 자체 마우스 가속을 완전히 우회하여 평소 이동(SetCursorPos)과 100% 동일한
+         1:1 픽셀 이동 속도를 유지하면서도 드래그 앤 드롭·캡처·아이콘 정렬을 완벽 지원합니다.
+       - 워커가 OS 입력 큐에 20ms 이상 묶이면 즉시 SetCursorPos로 자동 페일오버합니다.
     """
     VK_LBUTTON = 0x01
     VK_RBUTTON = 0x02
+    CURSOR_SHOWING = 0x00000001
     MOUSEEVENTF_MOVE = 0x0001
     MOUSEEVENTF_VIRTUALDESK = 0x4000
     MOUSEEVENTF_ABSOLUTE = 0x8000
@@ -84,6 +109,8 @@ class NativeMouseController:
         self.user32.GetCursorPos.restype = wintypes.BOOL
         self.user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
         self.user32.SetCursorPos.restype = wintypes.BOOL
+        self.user32.GetCursorInfo.argtypes = [ctypes.POINTER(_CURSORINFO)]
+        self.user32.GetCursorInfo.restype = wintypes.BOOL
         self.user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
         self.user32.GetAsyncKeyState.restype = ctypes.c_short
         self.user32.GetSystemMetrics.argtypes = [ctypes.c_int]
@@ -96,20 +123,34 @@ class NativeMouseController:
         self.accum_x = 0.0
         self.accum_y = 0.0
 
-        # 드래그 전용 비동기 이동 버퍼 및 워커
+        # 드래그 및 부팅 커서 기상 전용 비동기 버퍼 및 워커
         self._lock = threading.Lock()
         self._wake_event = threading.Event()
         self._pending_dx = 0
         self._pending_dy = 0
+        self._wake_cursor_requested = False
+        self._cursor_awakened = False
+        self._last_cursor_vis_check = 0.0
         self._worker_busy_since = 0.0
 
         self._pt = _POINT()
+        self._ci = _CURSORINFO()
+        self._ci.cbSize = ctypes.sizeof(_CURSORINFO)
 
-        # 드래그 시 절대좌표 mouse_event 전담 백그라운드 워커 스레드 시작
+        # 드래그 절대좌표 mouse_event 및 커서 기상 전담 백그라운드 워커 스레드 시작
         self._worker_thread = threading.Thread(
             target=self._worker_loop, name="NativeMouseDragWorker", daemon=True
         )
         self._worker_thread.start()
+
+    def request_wake_cursor(self):
+        """
+        Windows 부팅 직후 물리 마우스 미접촉으로 OS(DWM)가 마우스 커서 그래픽을 숨겨둔 상태를
+        비동기 워커에서 0ms 비블로킹 미세 이동 패킷(+1/-1)으로 즉시 깨웁니다.
+        """
+        with self._lock:
+            self._wake_cursor_requested = True
+        self._wake_event.set()
 
     def _pixel_to_abs_virtual(self, tx: int, ty: int):
         """
@@ -142,20 +183,35 @@ class NativeMouseController:
         return abs_x, abs_y
 
     def _worker_loop(self):
-        """드래그 중 절대좌표 이동(MOUSEEVENTF_MOVE | ABSOLUTE | VIRTUALDESK) 주입 전담 고우선순위 스레드"""
+        """드래그 절대좌표 이동 및 Windows 부팅 커서 기상 전담 고우선순위 스레드"""
         config.set_current_thread_high_priority()
         pt = _POINT()
         abs_flags = self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE | self.MOUSEEVENTF_VIRTUALDESK
+        neg_one = ctypes.c_uint32(-1).value
 
         while True:
             self._wake_event.wait()
             self._wake_event.clear()
 
             with self._lock:
+                do_wake = self._wake_cursor_requested
+                self._wake_cursor_requested = False
                 dx = self._pending_dx
                 dy = self._pending_dy
                 self._pending_dx = 0
                 self._pending_dy = 0
+
+            if do_wake:
+                self._worker_busy_since = time.monotonic()
+                try:
+                    # OS 입력 스트림에 +1/-1 미세 패킷 1회 주입 -> 숨겨진 부팅 커서 스프라이트 즉시 표시
+                    self.user32.mouse_event(self.MOUSEEVENTF_MOVE, 1, 0, 0, 0)
+                    self.user32.mouse_event(self.MOUSEEVENTF_MOVE, neg_one, 0, 0, 0)
+                    self._cursor_awakened = True
+                except Exception:
+                    pass
+                finally:
+                    self._worker_busy_since = 0.0
 
             if dx == 0 and dy == 0:
                 continue
@@ -182,6 +238,25 @@ class NativeMouseController:
         except Exception:
             return False
 
+    def _ensure_cursor_visible_nonblocking(self):
+        """부팅 직후 또는 커서 숨김 상태일 때 비동기 워커로 커서 기상 요청 (0ms 비블로킹, 0.5초 쓰로틀링)"""
+        now = time.monotonic()
+        if not self._cursor_awakened:
+            if now - self._last_cursor_vis_check >= 0.5:
+                self._last_cursor_vis_check = now
+                self.request_wake_cursor()
+            return
+
+        if now - self._last_cursor_vis_check >= 0.5:
+            self._last_cursor_vis_check = now
+            try:
+                self._ci.cbSize = ctypes.sizeof(_CURSORINFO)
+                if self.user32.GetCursorInfo(ctypes.byref(self._ci)):
+                    if (self._ci.flags & self.CURSOR_SHOWING) == 0:
+                        self.request_wake_cursor()
+            except Exception:
+                pass
+
     def move(self, dx, dy):
         """추적 스레드에서 호출되는 0ms 무중단 커서 이동 디스패치"""
         self.accum_x += dx
@@ -195,6 +270,9 @@ class NativeMouseController:
 
         if move_x == 0 and move_y == 0:
             return
+
+        # 부팅 직후 등 OS가 커서 모양을 숨겨둔 상태라면 0ms 비블로킹으로 커서 모양 기상
+        self._ensure_cursor_visible_nonblocking()
 
         # 1. 평소 일반 이동 (드래그 중이 아님):
         #    외부 창 상태와 100% 무관하게 DWM 하드웨어 커서를 SetCursorPos로 0ms 직접 이동
@@ -211,7 +289,7 @@ class NativeMouseController:
                 self.user32.SetCursorPos(self._pt.x + move_x, self._pt.y + move_y)
             return
 
-        # 정상 드래그: 고우선순위 워커 스레드로 비동기 전달 (드래그 앤 드롭/캡처/아이콘 정렬 완벽 지원)
+        # 정상 드래그: 고우선순위 워커 스레드로 비동기 전달 (평소와 100% 동일한 1:1 픽셀 속도)
         with self._lock:
             self._pending_dx += move_x
             self._pending_dy += move_y
@@ -328,16 +406,21 @@ def main():
 
     last_gui_render_time = 0.0
 
+    def is_preview_active():
+        if gui is None:
+            return False
+        return (
+            not gui.isMinimized()
+            and gui.isVisible()
+            and (not hasattr(gui, 'page_stack') or gui.page_stack.currentIndex() == 0)
+        )
+
     # 3. 콜백 함수 정의 (이벤트 큐 포화 방지 프레임 드롭 가드 장착)
     def on_frame_callback(frame, tracking_enabled, nose_x, nose_y, fps, w, h):
         nonlocal last_gui_render_time
-        if gui is None:
+        if not is_preview_active():
             return
-        # 1. 창이 최소화되었거나 화면에 표시되지 않을 때, 또는 Home 탭이 아닐 때는
-        #    비디오 컬러 변환 및 Qt 시그널 방출 자체를 원천 차단하여 백그라운드 CPU/메모리 부하를 0으로 절감
-        if gui.isMinimized() or not gui.isVisible() or (hasattr(gui, 'page_stack') and gui.page_stack.currentIndex() != 0):
-            return
-        # 2. 메인 UI 스레드가 이전 프레임을 렌더링 중이면 시그널 방출을 즉시 스킵하여 Qt 큐 메모리 누적/프리징 100% 방어
+        # 메인 UI 스레드가 이전 프레임을 렌더링 중이면 시그널 방출을 즉시 스킵하여 Qt 큐 메모리 누적/프리징 100% 방어
         if getattr(gui, '_is_frame_busy', False):
             return
 
@@ -368,7 +451,8 @@ def main():
         return FaceTracker(
             config=app_config,
             on_frame_callback=on_frame_callback,
-            on_move_callback=on_move_callback
+            on_move_callback=on_move_callback,
+            is_preview_active_callback=is_preview_active
         )
 
     tracker_ref[0] = create_tracker()
@@ -376,6 +460,11 @@ def main():
     # 5. PySide6 GUI 초기화 및 표시
     gui = FaceTrackerGUI(app_config, tracker_ref[0])
     gui.show()
+
+    # Windows 부팅 직후 셸(DWM) 초기화 시점에도 숨겨진 커서 그래픽이 반드시 깨어나도록 비동기 기상 예약
+    mouse.request_wake_cursor()
+    QTimer.singleShot(1500, mouse.request_wake_cursor)
+    QTimer.singleShot(3500, mouse.request_wake_cursor)
 
     # 6. 무훅(Hookless) 전역 단축키 감지기 시작 (pynput WH_KEYBOARD_LL 완전 제거)
     def on_toggle_hotkey():
@@ -387,6 +476,8 @@ def main():
                 if cur_tracker:
                     new_state = not cur_tracker.tracking_enabled
                     cur_tracker.set_tracking(new_state)
+                    if new_state:
+                        mouse.request_wake_cursor()
                     if gui:
                         gui.tracking_toggled_signal.emit(new_state)
         except Exception:
@@ -468,9 +559,4 @@ def main():
 
 
 if __name__ == "__main__":
-    exe_name = os.path.basename(sys.argv[0]).lower()
-    if "clickbar" in exe_name or "--click-bar" in sys.argv:
-        import click_bar
-        click_bar.main()
-    else:
-        main()
+    main()

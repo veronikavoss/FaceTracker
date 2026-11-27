@@ -31,9 +31,35 @@ def run_build():
     base_dir = os.path.dirname(os.path.abspath(__file__))
     dist_dir = os.path.join(base_dir, "dist")
 
-    # 1. 이전 빌드 산출물 청소
+    # 0. 기존 빌드 폴더(dist/FaceTracker)에 사용자가 저장한 최신 설정/프로필이 있다면
+    #    %APPDATA%\FaceTracker 영구 설정 폴더로 자동 백업/보존하여 빌드 시 초기화 100% 방지!
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        persistent_cfg_dir = os.path.join(appdata, "FaceTracker")
+        os.makedirs(persistent_cfg_dir, exist_ok=True)
+        existing_dist_dir = os.path.join(dist_dir, "FaceTracker")
+        for cfg_name in ("facetracker_config.json", "clickbar_config.json"):
+            dst_cfg = os.path.join(persistent_cfg_dir, cfg_name)
+            src_dist_cfg = os.path.join(existing_dist_dir, cfg_name)
+            if not os.path.exists(dst_cfg) and os.path.exists(src_dist_cfg):
+                try:
+                    shutil.copy2(src_dist_cfg, dst_cfg)
+                    print(f"[설정 보존] 기존 사용자 설정을 영구 폴더로 안전 이관: {dst_cfg}")
+                except Exception as e:
+                    print(f"[설정 보존 경고] {cfg_name} 이관 실패: {e}")
+
+    # 1. 이전 빌드 산출물 청소 (실행 중인 FaceTracker/ClickBar가 dist 폴더를 잠그고 있으면 안전하게 안내)
     if os.path.exists(dist_dir):
         print("[1/5] 이전 빌드 폴더(dist) 정리 중...")
+        locked_exe = os.path.join(dist_dir, "FaceTracker", "FaceTracker.exe")
+        if os.path.exists(locked_exe):
+            try:
+                with open(locked_exe, "r+b"):
+                    pass
+            except PermissionError:
+                print("[경고] 현재 dist\\FaceTracker\\FaceTracker.exe (또는 ClickBar)가 실행 중이라 덮어쓸 수 없습니다.")
+                print("       실행 중인 FaceTracker와 ClickBar를 모두 종료한 뒤 다시 build.py를 실행해 주세요.")
+                sys.exit(1)
         try:
             shutil.rmtree(dist_dir)
         except Exception as e:
@@ -109,22 +135,13 @@ def run_build():
     else:
         print("  -> 컴파일러 누락으로 ClickBar 바이너리 생성을 건너뜁니다.")
 
-    # 5. 모델, 사운드, 설정 파일 동봉 (click_bar.py는 FaceTracker.exe에 컴파일 내장되므로 제외)
-    print("[5/5] 모델, 사운드 및 환경설정 파일 동봉 중...")
+    # 5. 모델, 사운드 및 아이콘 파일 동봉
+    #    (사용자 설정 json 파일은 %APPDATA%\FaceTracker에서 영구 관리하므로 빌드 시 덮어쓰지 않음)
+    print("[5/5] 모델, 사운드 및 아이콘 파일 동봉 중...")
     model_src = os.path.join(base_dir, "face_detection_yunet_2023mar.onnx")
     if os.path.exists(model_src):
         shutil.copy2(model_src, target_dist)
         print(f"  -> ONNX 모델 동봉 완료: {model_src}")
-
-    config_src = os.path.join(base_dir, "facetracker_config.json")
-    if os.path.exists(config_src):
-        shutil.copy2(config_src, target_dist)
-        print(f"  -> 환경설정 파일 동봉 완료: {config_src}")
-
-    cb_cfg_src = os.path.join(base_dir, "clickbar_config.json")
-    if os.path.exists(cb_cfg_src):
-        shutil.copy2(cb_cfg_src, target_dist)
-        print(f"  -> 클릭바 설정 파일 동봉 완료: {cb_cfg_src}")
 
     for ico in ["facetracker.ico", "clickbar.ico"]:
         ico_src = os.path.join(base_dir, ico)

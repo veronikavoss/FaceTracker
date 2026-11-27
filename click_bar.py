@@ -205,13 +205,41 @@ def get_base_dir():
         
     return os.path.dirname(os.path.abspath(__file__))
 
+def get_config_dir():
+    """클릭바 설정을 영구 보존하는 표준 설정 폴더 (%APPDATA%\\FaceTracker) 반환"""
+    base_dir = get_base_dir()
+    if os.path.exists(os.path.join(base_dir, "portable.flag")):
+        return base_dir
+
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        cfg_dir = os.path.join(appdata, "FaceTracker")
+    else:
+        cfg_dir = os.path.join(os.path.expanduser("~"), ".facetracker")
+
+    try:
+        os.makedirs(cfg_dir, exist_ok=True)
+        return cfg_dir
+    except Exception:
+        return base_dir
+
 # CWD가 시스템 폴더(예: C:\Windows\System32)로 시작할 때의 경로/권한 문제를 100% 방지
 try:
     os.chdir(get_base_dir())
 except Exception:
     pass
 
-CONFIG_PATH = os.path.join(get_base_dir(), "clickbar_config.json")
+CONFIG_PATH = os.path.join(get_config_dir(), "clickbar_config.json")
+
+# 최초 전환 시 기존 실행 폴더의 clickbar_config.json을 영구 폴더로 자동 이관
+try:
+    if not os.path.exists(CONFIG_PATH):
+        _legacy_cb_cfg = os.path.join(get_base_dir(), "clickbar_config.json")
+        if os.path.abspath(_legacy_cb_cfg) != os.path.abspath(CONFIG_PATH) and os.path.exists(_legacy_cb_cfg):
+            import shutil
+            shutil.copy2(_legacy_cb_cfg, CONFIG_PATH)
+except Exception:
+    pass
 
 DEFAULT_CONFIG = {
     "active": True,
