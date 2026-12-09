@@ -28,7 +28,7 @@ def play_click_sound():
     except Exception:
         pass
 
-from PySide6.QtCore import Qt, QPoint, QRect, QTimer
+from PySide6.QtCore import Qt, QPoint, QRect, QRectF, QTimer
 from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QCursor, QIcon
 from PySide6.QtWidgets import (
     QApplication, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
@@ -40,11 +40,16 @@ from PySide6.QtWidgets import (
 # ========================================================
 user32 = ctypes.windll.user32
 
+GWL_STYLE = -16
 GWL_EXSTYLE = -20
+WS_MAXIMIZEBOX = 0x00010000
+WS_THICKFRAME = 0x00040000
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
+WM_NCHITTEST = 0x0084
+HTCLIENT = 1
 
 HWND_TOPMOST = wintypes.HWND(-1)
 HWND_NOTOPMOST = wintypes.HWND(-2)
@@ -242,7 +247,7 @@ except Exception:
     pass
 
 DEFAULT_CONFIG = {
-    "active": True,
+    "active": False,
     "current_mode": "LEFT",
     "dwell_time": 0.8,
     "dwell_radius": 10,
@@ -294,7 +299,7 @@ class ClickBarButton(QPushButton):
         self.is_dragging_state = False
         self.is_drag_active = False
         self.drag_start_mouse_pos = QPoint()
-        self.setFixedSize(38, 38)
+        self.setFixedSize(44, 46)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
@@ -387,11 +392,16 @@ class ClickBarButton(QPushButton):
             pen = QPen(border_color, border_width, Qt.PenStyle.SolidLine)
         painter.setPen(pen)
         painter.setBrush(QBrush(bg_color))
-        painter.drawRoundedRect(1, 1, w - 2, h - 2, 3, 3)
+        inset = max(0.75, border_width / 2.0)
+        painter.drawRoundedRect(QRectF(inset, inset, w - inset * 2.0, h - inset * 2.0), 2.5, 2.5)
 
-        # 2. 아이콘 렌더링 (중심 기준 축소 렌더링)
+        # 2. 아이콘 렌더링 (버튼 크기 44x44에 맞춰 1.3배 확대 배치)
         cx = w / 2.0
-        cy = 13.5
+        cy = h * 0.375
+        painter.save()
+        painter.translate(cx, cy)
+        painter.scale(1.3, 1.3)
+        painter.translate(-cx, -cy)
 
         if self.key == "ON/OFF":
             # 전원 아이콘 (ON: 그린, OFF: 레드/그레이)
@@ -537,6 +547,8 @@ class ClickBarButton(QPushButton):
             rt.lineTo(cx + 1.5, cy + 3.5)
             rt.closeSubpath()
             painter.drawPath(rt)
+
+        painter.restore()
 
         # 3. 하단 텍스트 라벨 렌더링
         font = QFont("Segoe UI", 6)
@@ -768,6 +780,8 @@ class ClickBarWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.cfg = load_config()
+        # 처음 실행 시 항상 OFF 상태로 시작하도록 강제 초기화
+        self.cfg["active"] = False
 
         # 윈도우 속성 설정 (작업표시줄 등록, 프레임리스)
         self.setWindowTitle("ClickBar")
@@ -776,8 +790,8 @@ class ClickBarWindow(QWidget):
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        self.setStyleSheet("background-color: #E2E8F0;")
 
         self.buttons = {}
         self.is_dragging_mouse = False  # DRAG 모드 동작 중 여부
@@ -858,10 +872,26 @@ class ClickBarWindow(QWidget):
             WINEVENT_OUTOFCONTEXT
         )
 
+    def nativeEvent(self, eventType, message):
+        """외곽 테두리 마우스 오버 시 Windows 크기 조절 화살표(HTLEFT/HTTOP 등)가 절대 나타나지 않도록 항상 HTCLIENT 반환"""
+        if sys.platform == "win32" and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == WM_NCHITTEST:
+                    return True, HTCLIENT
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
     def showEvent(self, event):
         super().showEvent(event)
-        # Windows API를 호출하여 작업 표시줄 노출(WS_EX_APPWINDOW) 및 포커스 비활성화(WS_EX_NOACTIVATE) 적용
-        hwnd = self.winId()
+        # Windows API를 호출하여 크기 조절 스타일 제거 + 작업 표시줄 노출(WS_EX_APPWINDOW) 및 포커스 비활성화(WS_EX_NOACTIVATE) 적용
+        hwnd = int(self.winId())
+        win_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        new_win_style = win_style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX)
+        if new_win_style != win_style:
+            user32.SetWindowLongW(hwnd, GWL_STYLE, new_win_style)
+
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         style = (style | WS_EX_APPWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_TOOLWINDOW
         if self.cfg.get("always_on_top", True):
@@ -921,7 +951,13 @@ class ClickBarWindow(QWidget):
         self.show()
         self.move(cur_pos)
 
-        # 2. Win32 Extended Style 및 Z-order 동기화
+        # 2. Win32 Style/Extended Style 및 Z-order 동기화 (크기 조절 불가 유지)
+        hwnd = int(self.winId())
+        win_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        new_win_style = win_style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX)
+        if new_win_style != win_style:
+            user32.SetWindowLongW(hwnd, GWL_STYLE, new_win_style)
+
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         style = (style | WS_EX_APPWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_TOOLWINDOW
 
@@ -944,22 +980,22 @@ class ClickBarWindow(QWidget):
         self._apply_always_on_top(self.cfg.get("always_on_top", True))
 
     def _init_ui(self):
-        # 외곽 프레임 (30% 콤팩트 축소 마진)
+        # 외곽 테두리 및 여백 완전 제거 (가장자리 픽셀에서도 바로 버튼 클릭 가능)
         main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(3, 3, 3, 3)
+        main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
         self.frame = QFrame()
         self.frame.setStyleSheet("""
             QFrame {
                 background-color: #E2E8F0;
-                border: 1.5px solid #94A3B8;
-                border-radius: 5px;
+                border: 1px solid #94A3B8;
+                border-radius: 0px;
             }
         """)
         f_layout = QHBoxLayout(self.frame)
-        f_layout.setContentsMargins(3, 3, 3, 3)
-        f_layout.setSpacing(3)
+        f_layout.setContentsMargins(0, 0, 0, 0)
+        f_layout.setSpacing(0)
 
         # 8개 버튼 정의 (키, 라벨)
         btn_defs = [
@@ -980,13 +1016,12 @@ class ClickBarWindow(QWidget):
             f_layout.addWidget(btn)
 
         main_layout.addWidget(self.frame)
-        self.frame.mousePressEvent = self.mousePressEvent
 
         # 전원 상태에 따른 초기 버튼 표시/숨김 동기화
         self._update_power_ui()
 
     def _update_power_ui(self):
-        """전원(ON/OFF) 상태에 따라 버튼을 표시하거나 숨겨 툴바를 접고 펼침"""
+        """전원(ON/OFF) 상태에 따라 버튼을 표시하거나 숨겨 툴바를 접고 펼침 (고정 크기 잠금)"""
         is_on = self.cfg.get("active", True)
         if "ON/OFF" in self.buttons:
             self.buttons["ON/OFF"].is_power_on = is_on
@@ -1002,15 +1037,21 @@ class ClickBarWindow(QWidget):
                 if k in self.buttons:
                     self.buttons[k].hide()
 
-        self.frame.adjustSize()
-        self.adjustSize()
+        visible_count = len(self.buttons) if is_on else 1
+        btn_w = 44
+        btn_h = 46
+        border_px = 1
+        target_w = max(btn_w, visible_count * btn_w) + border_px * 2
+        target_h = btn_h + border_px * 2
+        self.frame.setFixedSize(target_w, target_h)
+        self.setFixedSize(target_w, target_h)
 
         # 화면 우측이나 하단으로 잘려나가지 않도록 화면 경계 보정
         screen = QApplication.primaryScreen().availableGeometry()
         cur_x = self.x()
         cur_y = self.y()
-        new_x = max(screen.left(), min(cur_x, screen.right() - self.width() - 5))
-        new_y = max(screen.top(), min(cur_y, screen.bottom() - self.height() - 5))
+        new_x = max(screen.left(), min(cur_x, screen.left() + screen.width() - target_w))
+        new_y = max(screen.top(), min(cur_y, screen.top() + screen.height() - target_h))
         if new_x != cur_x or new_y != cur_y:
             self.move(new_x, new_y)
 
@@ -1030,9 +1071,10 @@ class ClickBarWindow(QWidget):
         self.on_off_hover_ready = True
 
     def _get_button_under_cursor(self, cur_pos):
-        """현재 마우스 커서 위치(QPoint 논리 좌표)에 위치한 버튼(key, btn)을 반환"""
+        """현재 마우스 커서 위치(QPoint 논리 좌표)에 위치한 버튼(key, btn)을 반환 (외곽 1px 경계 포함)"""
         if not self.isVisible():
             return None, None
+        visible_btns = []
         for key, btn in self.buttons.items():
             if not btn.isVisible():
                 continue
@@ -1040,6 +1082,15 @@ class ClickBarWindow(QWidget):
             btn_rect = QRect(btn_pos, btn.size())
             if btn_rect.contains(cur_pos):
                 return key, btn
+            visible_btns.append((key, btn, btn_rect))
+
+        # High-DPI 반올림 등으로 정확히 외곽 1px 경계에 걸쳤을 때도 가장 가까운 버튼으로 즉시 매칭
+        if visible_btns and self.frameGeometry().contains(cur_pos):
+            nearest = min(
+                visible_btns,
+                key=lambda item: abs(cur_pos.x() - item[2].center().x())
+            )
+            return nearest[0], nearest[1]
         return None, None
 
     def _start_follow_moving(self):
@@ -1213,7 +1264,12 @@ class ClickBarWindow(QWidget):
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton:
-            self._start_native_drag()
+            # 1px 외곽선을 직접 클릭했을 때도 가장 가까운 버튼이 즉시 눌리도록 처리
+            key, _ = self._get_button_under_cursor(event.globalPosition().toPoint())
+            if key:
+                self._on_button_clicked(key)
+            else:
+                self._start_native_drag()
             event.accept()
 
     def mouseMoveEvent(self, event):

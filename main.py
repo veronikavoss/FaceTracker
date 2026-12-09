@@ -25,7 +25,7 @@ import threading
 from ctypes import wintypes
 
 from PySide6.QtWidgets import QApplication
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QImage, QIcon
 from PySide6.QtCore import QTimer
 import cv2
 
@@ -394,7 +394,18 @@ def main():
     # 0. 프로세스 우선순위를 HIGH_PRIORITY_CLASS로 즉시 격상 (타 앱 CPU 100% 폭주 시에도 커서 절대 무중단)
     config.elevate_process_priority()
 
+    try:
+        # Windows 작업 표시줄에서 FaceTracker가 독립된 앱 아이콘으로 확실히 표시되도록 AppUserModelID 등록
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("FaceTracker.App")
+    except Exception:
+        pass
+
     app = QApplication(sys.argv)
+    app.setApplicationName("Face Tracker")
+    app.setApplicationVersion("1.0")
+    ico_path = os.path.join(config.get_base_dir(), "facetracker.ico")
+    if os.path.exists(ico_path):
+        app.setWindowIcon(QIcon(ico_path))
 
     # 1. 설정 로드
     app_config = config.load_config()

@@ -673,7 +673,7 @@ class CustomTitleBar(QWidget):
         self.title_lbl.setStyleSheet("color: #E2E8F0; font-size: 13px; font-weight: 700; letter-spacing: 0.3px;")
         layout.addWidget(self.title_lbl)
         
-        version_lbl = QLabel("v2.2")
+        version_lbl = QLabel("v1.0")
         version_lbl.setStyleSheet("color: #64748B; font-size: 11px; font-weight: bold; margin-left: 6px;")
         layout.addWidget(version_lbl)
         
@@ -860,9 +860,16 @@ class FaceTrackerGUI(QWidget):
         
         self.setStyleSheet(STYLE_SHEET)
         
-        ico_path = os.path.join(config.get_base_dir(), "facetracker.ico")
-        if os.path.exists(ico_path):
-            self.setWindowIcon(QIcon(ico_path))
+        self._win_icon_big = None
+        self._win_icon_small = None
+        self._taskbar_style_applied = False
+        self._ico_path = os.path.join(config.get_base_dir(), "facetracker.ico")
+        if not os.path.exists(self._ico_path):
+            fallback_ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "facetracker.ico")
+            if os.path.exists(fallback_ico):
+                self._ico_path = fallback_ico
+        if os.path.exists(self._ico_path):
+            self.setWindowIcon(QIcon(self._ico_path))
         self.setWindowTitle("Face Tracker")
         
         # 카메라 하드웨어 이름 매핑 리스트: [(id, name), ...]
@@ -2100,6 +2107,103 @@ class FaceTrackerGUI(QWidget):
                 self.click_bar_chk.setChecked(False)
                 self.click_bar_chk.blockSignals(False)
 
+    def _apply_win32_taskbar_icon(self):
+        """Windows 프레임리스 창에서 작업 표시줄 등록(WS_EX_APPWINDOW) 및 네이티브 아이콘(WM_SETICON)을 강제 보장"""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = wintypes.LONG
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+            user32.SetWindowLongW.restype = wintypes.LONG
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.UINT
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT
+            ]
+            user32.LoadImageW.restype = wintypes.HANDLE
+            user32.SendMessageW.argtypes = [
+                wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+            ]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+            user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            user32.GetSystemMetrics.restype = ctypes.c_int
+
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+
+            GWL_STYLE = -16
+            GWL_EXSTYLE = -20
+            WS_MINIMIZEBOX = 0x00020000
+            WS_EX_TOOLWINDOW = 0x00000080
+            WS_EX_APPWINDOW = 0x00040000
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOZORDER = 0x0004
+            SWP_NOACTIVATE = 0x0010
+            SWP_FRAMECHANGED = 0x0020
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            WM_SETICON = 0x0080
+            ICON_SMALL = 0
+            ICON_BIG = 1
+            SM_CXICON = 11
+            SM_CYICON = 12
+            SM_CXSMICON = 49
+            SM_CYSMICON = 50
+
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            new_style = style | WS_MINIMIZEBOX
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            new_ex_style = (ex_style | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
+
+            if (new_style != style) or (new_ex_style != ex_style) or (not self._taskbar_style_applied):
+                if new_style != style:
+                    user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+                if new_ex_style != ex_style:
+                    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex_style)
+                user32.SetWindowPos(
+                    hwnd, 0, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+                )
+                self._taskbar_style_applied = True
+
+            if self._ico_path and os.path.exists(self._ico_path):
+                if not self._win_icon_big:
+                    self._win_icon_big = user32.LoadImageW(
+                        None, self._ico_path, IMAGE_ICON,
+                        user32.GetSystemMetrics(SM_CXICON),
+                        user32.GetSystemMetrics(SM_CYICON),
+                        LR_LOADFROMFILE
+                    )
+                if not self._win_icon_small:
+                    self._win_icon_small = user32.LoadImageW(
+                        None, self._ico_path, IMAGE_ICON,
+                        user32.GetSystemMetrics(SM_CXSMICON),
+                        user32.GetSystemMetrics(SM_CYSMICON),
+                        LR_LOADFROMFILE
+                    )
+                if self._win_icon_big:
+                    user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, self._win_icon_big)
+                if self._win_icon_small:
+                    user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, self._win_icon_small)
+        except Exception as e:
+            print(f"[FaceTracker] 작업 표시줄 아이콘 적용 경고: {e}")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_win32_taskbar_icon()
+
     def changeEvent(self, event):
         """창이 최소화될 때 UI 렌더링 캐시 및 비디오 버퍼를 즉시 OS에 반환하여 백그라운드 메모리 극소화"""
         if event.type() == QEvent.Type.WindowStateChange:
@@ -2133,5 +2237,22 @@ class FaceTrackerGUI(QWidget):
             except Exception as e:
                 print(f"[카메라] 장치 해제 중 오류: {e}")
                 
+        # 4. 네이티브 Win32 아이콘 핸들 정리
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                user32.DestroyIcon.argtypes = [wintypes.HICON]
+                user32.DestroyIcon.restype = wintypes.BOOL
+                if self._win_icon_big:
+                    user32.DestroyIcon(self._win_icon_big)
+                    self._win_icon_big = None
+                if self._win_icon_small:
+                    user32.DestroyIcon(self._win_icon_small)
+                    self._win_icon_small = None
+            except Exception:
+                pass
+
         config.trim_process_memory()
         event.accept()
