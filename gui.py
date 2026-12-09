@@ -1,18 +1,15 @@
 import os
 import sys
 import subprocess
-from PySide6.QtCore import Qt, QPoint, Signal, Slot, QSize, QTimer, QEvent
-from PySide6.QtGui import QImage, QPixmap, QColor, QFont, QIcon, QPainter, QBrush, QPen
+from PySide6.QtCore import Qt, QPoint, Signal, Slot, QTimer, QEvent
+from PySide6.QtGui import QImage, QPixmap, QColor, QIcon
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QSlider, QComboBox, QCheckBox, QFrame, QStackedWidget,
-    QGraphicsDropShadowEffect, QSizePolicy, QSpacerItem, QScrollArea, QGridLayout,
+    QGraphicsDropShadowEffect, QSizePolicy, QScrollArea, QGridLayout,
     QDialog, QLineEdit, QMessageBox, QStackedLayout
 )
-import cv2
-import numpy as np
 import config
-from pynput import keyboard  # type: ignore
 
 REG_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 REG_APP_NAME = "FaceTracker"
@@ -41,11 +38,6 @@ def get_auto_start_target():
         pyw = os.path.join(py_dir, "pythonw.exe")
         exe_to_use = pyw if os.path.exists(pyw) else sys.executable
         return exe_to_use, f'"{main_py}"', base_dir
-
-def get_expected_auto_start_cmd() -> str:
-    """현재 실행 파일 기준 등록되어야 할 올바른 명령줄 반환"""
-    exe_path, args, _ = get_auto_start_target()
-    return f'"{exe_path}" {args}'.strip()
 
 def _cleanup_legacy_registry_run():
     """과거 레지스트리 Run 항목 제거 (작업 스케줄러와의 중복 실행 원천 차단)"""
@@ -279,7 +271,8 @@ def launch_elevated_instance() -> bool:
     try:
         import ctypes
         exe_path, args, working_dir = get_auto_start_target()
-        ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe_path, args, working_dir, 1)
+        relaunch_args = f"{args} --relaunch".strip()
+        ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe_path, relaunch_args, working_dir, 1)
         return ret > 32
     except Exception as e:
         print(f"[FaceTracker] 관리자 권한 재실행 오류: {e}")
@@ -847,10 +840,11 @@ class FaceTrackerGUI(QWidget):
     frame_received_signal = Signal(QImage, bool, int, int, int, int, int)
     tracking_toggled_signal = Signal(bool)
 
-    def __init__(self, app_config, tracker):
+    def __init__(self, app_config, tracker, show_event_handle=None):
         super().__init__()
         self.config = app_config
         self.tracker = tracker
+        self._show_event_handle = show_event_handle
         
         # 윈도우 기본 설정 (프레임리스 + 둥근 모서리)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
@@ -919,7 +913,6 @@ class FaceTrackerGUI(QWidget):
         self.tracking_toggled_signal.connect(self.sync_tracking_ui)
         
         self.is_recording_hotkey = False
-        self.key_listener = None
         self._is_frame_busy = False
 
         # 머무름 클릭 바(Click Bar) 서브프로세스 관리
@@ -961,20 +954,6 @@ class FaceTrackerGUI(QWidget):
                 return dshow_cams
         except Exception as e:
             print(f"[카메라 감지] DirectShow 열거 예외: {e}")
-
-        # 2. Fallback: QMediaDevices (비-Windows 또는 COM 실패 시에만 지연 임포트)
-        try:
-            from PySide6.QtMultimedia import QMediaDevices
-            devs = QMediaDevices.videoInputs()
-            result = []
-            for idx, d in enumerate(devs):
-                dname = d.description().strip() or f"카메라 {idx}"
-                result.append((idx, dname))
-            if result:
-                print(f"[카메라 감지 완료] QMediaDevices 검출 목록: {result}")
-                return result
-        except Exception as e:
-            print(f"[카메라 감지] QMediaDevices 예외: {e}")
 
         return [(0, "기본 카메라 (카메라 0)"), (1, "카메라 1")]
 
@@ -1059,10 +1038,6 @@ class FaceTrackerGUI(QWidget):
         self.video_canvas.setStyleSheet("background-color: #000000; border: 1.5px solid #2B3A54; border-radius: 8px;")
         self.video_canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
         vc_layout.addWidget(self.video_canvas, 0, Qt.AlignmentFlag.AlignCenter)
-        
-        # 이전 하단 메타바 요소들은 단순화를 위해 완전 제거 (참조 안전용 None 초기화)
-        self.cam_name_lbl = None
-        self.badge_detected = None
         
         layout.addWidget(video_card)
         
@@ -1177,7 +1152,8 @@ class FaceTrackerGUI(QWidget):
         bc_layout.addLayout(aux_box)
         bc_layout.addSpacing(6)
 
-        self.start_btn = QPushButton("▶   START TRACKING (F12)")
+        cur_hk = str(self.config.get("tracking_toggle_key", "f12")).upper()
+        self.start_btn = QPushButton(f"▶   START TRACKING ({cur_hk})")
         self.start_btn.setObjectName("StartButton")
         self.start_btn.setCheckable(True)
         self.start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1194,7 +1170,7 @@ class FaceTrackerGUI(QWidget):
         bc_layout.addWidget(self.start_btn)
         
         # 하단 상태 텍스트
-        self.status_text = QLabel("상태: 비활성 (F12를 누르거나 위 버튼을 클릭하여 추적 시작)")
+        self.status_text = QLabel(f"상태: 비활성 ({cur_hk}를 누르거나 위 버튼을 클릭하여 추적 시작)")
         self.status_text.setStyleSheet("color: #94A3B8; font-size: 12px; font-weight: 600; margin-top: 6px;")
         self.status_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
         bc_layout.addWidget(self.status_text)
@@ -1302,6 +1278,18 @@ class FaceTrackerGUI(QWidget):
         self.close_clickbar_on_exit_chk.toggled.connect(self._on_close_clickbar_on_exit_toggled)
         chk_grid.addWidget(self.close_clickbar_on_exit_chk, 1, 1)
 
+        # 5) 앱 실행 시 최소화 상태로 시작
+        self.start_minimized_chk = QCheckBox("앱 실행 시 창 최소화 상태로 시작")
+        self.start_minimized_chk.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.start_minimized_chk.setStyleSheet(chk_style)
+        self.start_minimized_chk.setToolTip(
+            "부팅 자동 실행 시 메인 설정 창이 화면을 가리지 않고\n"
+            "작업 표시줄에 최소화된 상태로 조용히 시작합니다."
+        )
+        self.start_minimized_chk.setChecked(self.config.get("start_minimized", False))
+        self.start_minimized_chk.toggled.connect(self._on_start_minimized_toggled)
+        chk_grid.addWidget(self.start_minimized_chk, 2, 0)
+
         sc_layout.addLayout(chk_grid)
 
         c_layout.addWidget(startup_card)
@@ -1342,7 +1330,7 @@ class FaceTrackerGUI(QWidget):
         tip_th = "미세한 머리 떨림이나 호흡으로 인한 불필요한 커서 흔들림을 방지하는 최소 움직임 임계값(Deadzone)입니다.\n이 값 이하의 미세한 움직임은 무시하여 정지 상태를 안정적으로 유지합니다."
         tip_sm = "마우스 포인터의 이동 궤적을 부드럽게 다듬는 평활화 강도입니다.\n값이 클수록 커서 떨림이 줄어들고 움직임이 부드러워지며, 값이 작을수록 즉각적이고 민첩하게 반응합니다."
         tip_acc = "머리를 빠르게 움직일 때 마우스 포인터 이동 거리를 추가 증폭하는 가속 기능입니다.\n고개를 크게 돌리지 않아도 화면 구석까지 손쉽게 이동할 수 있습니다."
-        tip_ci = "장시간 사용 시 얼굴 인식 위치의 미세 누적 오차(Drift)를 재정렬하고 보정하는 주기(초 단위)입니다.\n기본값 5초가 가장 안정적입니다."
+        tip_ci = "장시간 사용 시 얼굴 인식 위치의 미세 누적 오차(Drift)를 코끝에 재정렬하는 보정 주기(프레임 단위)입니다.\n기본값 5프레임(30FPS 기준 약 0.16초)이 가장 안정적입니다."
         tip_il = "주변 조명 변화, 모니터 화면 빛 반사, 그림자 등으로 인한 급격한 프레임 밝기 왜곡을 감지하여\n오작동을 방지하는 광량 임계값입니다."
         tip_sp = "재채기나 카메라 순간 노이즈 등으로 인해 마우스 포인터가 갑자기 엉뚱한 위치로\n순간 이동(튐 현상)하는 것을 감지하여 차단하는 최대 이동 제한 픽셀입니다."
 
@@ -1350,12 +1338,12 @@ class FaceTrackerGUI(QWidget):
         grid.addWidget(make_field_lbl("민감도 X:", tip_sx), 0, 0)
         self.sx_slider = QSlider(Qt.Orientation.Horizontal)
         self.sx_slider.setRange(0, 50)
-        self.sx_slider.setValue(int(self.config.get("sensitivity_x", 27)))
+        self.sx_slider.setValue(int(self.config.get("sensitivity_x", 25)))
         self.sx_slider.setToolTip(tip_sx)
         self.sx_slider.valueChanged.connect(self._on_sx_changed)
         
         self.sx_badge = ClickableValueBadge(
-            initial_text=f"{self.config.get('sensitivity_x', 27)}",
+            initial_text=f"{self.config.get('sensitivity_x', 25)}",
             min_val=0, max_val=50, is_float=False, scale=1.0,
             color="#38BDF8", tooltip=tip_sx, slider=self.sx_slider
         )
@@ -1366,12 +1354,12 @@ class FaceTrackerGUI(QWidget):
         grid.addWidget(make_field_lbl("민감도 Y:", tip_sy), 0, 3)
         self.sy_slider = QSlider(Qt.Orientation.Horizontal)
         self.sy_slider.setRange(0, 50)
-        self.sy_slider.setValue(int(self.config.get("sensitivity_y", 27)))
+        self.sy_slider.setValue(int(self.config.get("sensitivity_y", 25)))
         self.sy_slider.setToolTip(tip_sy)
         self.sy_slider.valueChanged.connect(self._on_sy_changed)
         
         self.sy_badge = ClickableValueBadge(
-            initial_text=f"{self.config.get('sensitivity_y', 27)}",
+            initial_text=f"{self.config.get('sensitivity_y', 25)}",
             min_val=0, max_val=50, is_float=False, scale=1.0,
             color="#38BDF8", tooltip=tip_sy, slider=self.sy_slider
         )
@@ -1577,10 +1565,12 @@ class FaceTrackerGUI(QWidget):
         c_layout.setContentsMargins(20, 18, 20, 18)
         c_layout.setSpacing(12)
         
+        cur_hk = str(self.config.get("tracking_toggle_key", "f12")).upper()
         tips = [
-            "🎯 <b>마우스 추적 시작/일시정지</b>: Home 탭의 <code>START TRACKING</code> 버튼을 클릭하거나 <code>F12</code> 단축키를 누르세요.",
-            "📷 <b>카메라 퀵 제어</b>: Home 탭에서 웹캠 이름(로지텍 등)을 확인하고, 해상도(640x480/1280x720)와 노출을 바로 조작할 수 있습니다.",
-            "💾 <b>프로필 관리</b>: Settings 탭에서 '게임용', '작업용', '정밀조준' 등 사용자만의 설정값을 프로필로 저장하고 언제든 불러올 수 있습니다."
+            f"🎯 <b>마우스 추적 시작/일시정지</b>: Home 탭의 <code>START TRACKING</code> 버튼을 클릭하거나 설정한 단축키(현재 <code>{cur_hk}</code>)를 누르세요.",
+            "📷 <b>카메라 제어</b>: Home 탭에서 연결된 웹캠을 선택하고, <code>카메라 고급 설정 창 열기</code>로 노출·밝기 등 드라이버 옵션을 바로 조절할 수 있습니다.",
+            "🖱️ <b>머무름 클릭 바 (Click Bar)</b>: Home 탭에서 클릭바를 켜거나 Settings 탭에서 자동 실행·최소화 시작 옵션을 조합해 손을 쓰지 않고 클릭할 수 있습니다.",
+            "💾 <b>프로필 관리</b>: Settings 탭에서 '작업용', '정밀조준' 등 사용자별 모션·감도 설정값을 프로필로 저장하고 언제든 전환할 수 있습니다."
         ]
         
         for t in tips:
@@ -1606,6 +1596,33 @@ class FaceTrackerGUI(QWidget):
         self.profile_combo.setCurrentText(cur)
         self.profile_combo.blockSignals(False)
 
+    def _apply_motion_sliders_silently(self, data):
+        """슬라이더 시그널 연쇄 저장 없이 모션 설정값 전체(보정 주기 포함)를 UI에 1회 일괄 반영"""
+        sx = int(data.get("sensitivity_x", 25))
+        sy = int(data.get("sensitivity_y", 25))
+        th = int(data.get("motion_threshold", 2))
+        sm = int(data.get("smoothing", 3))
+        acc = int(data.get("acceleration", 5))
+        ci = int(data.get("correction_interval", 5))
+        il = float(data.get("illumination_threshold", 10.0))
+        sp = float(data.get("spike_threshold", 15.0))
+
+        pairs = [
+            (self.sx_slider, sx, self.sx_badge, str(sx)),
+            (self.sy_slider, sy, self.sy_badge, str(sy)),
+            (self.th_slider, th, self.th_badge, str(th)),
+            (self.sm_slider, sm, self.sm_badge, str(sm)),
+            (self.acc_slider, acc, self.acc_badge, str(acc)),
+            (self.ci_slider, ci, self.ci_badge, str(ci)),
+            (self.il_slider, int(round(il * 10)), self.il_badge, f"{il:.1f}"),
+            (self.sp_slider, int(round(sp * 10)), self.sp_badge, f"{sp:.1f}px"),
+        ]
+        for slider, val, badge, text in pairs:
+            slider.blockSignals(True)
+            slider.setValue(val)
+            slider.blockSignals(False)
+            badge.setText(text)
+
     def _on_profile_selected(self, pname):
         if not pname:
             return
@@ -1614,27 +1631,12 @@ class FaceTrackerGUI(QWidget):
             p_data = profiles[pname]
             self.config["current_profile"] = pname
             
-            # 현재 슬라이더 및 config에 프로필 데이터 적용
+            # 현재 슬라이더 및 config에 프로필 데이터 적용 (1회만 저장)
             for k, v in p_data.items():
                 self.config[k] = v
             config.save_config(self.config)
             
-            # UI 슬라이더 업데이트 (블록 시그널 방지하면서 반영)
-            self.sx_slider.setValue(int(p_data.get("sensitivity_x", 27)))
-            self.sy_slider.setValue(int(p_data.get("sensitivity_y", 27)))
-            self.th_slider.setValue(int(p_data.get("motion_threshold", 2)))
-            self.sm_slider.setValue(int(p_data.get("smoothing", 3)))
-            self.acc_slider.setValue(int(p_data.get("acceleration", 5)))
-            self.il_slider.setValue(int(float(p_data.get("illumination_threshold", 10.0)) * 10))
-            self.sp_slider.setValue(int(float(p_data.get("spike_threshold", 15.0)) * 10))
-            
-            self.sx_badge.setText(str(p_data.get("sensitivity_x", 27)))
-            self.sy_badge.setText(str(p_data.get("sensitivity_y", 27)))
-            self.th_badge.setText(str(p_data.get("motion_threshold", 2)))
-            self.sm_badge.setText(str(p_data.get("smoothing", 3)))
-            self.acc_badge.setText(str(p_data.get("acceleration", 5)))
-            self.il_badge.setText(f"{float(p_data.get('illumination_threshold', 10.0)):.1f}")
-            self.sp_badge.setText(f"{float(p_data.get('spike_threshold', 15.0)):.1f}px")
+            self._apply_motion_sliders_silently(p_data)
             
             if hasattr(self.tracker, "yunet_filter"):
                 self.tracker.yunet_filter.config = self.config
@@ -1748,28 +1750,17 @@ class FaceTrackerGUI(QWidget):
         self.start_btn.setChecked(enabled)
         self.start_btn.blockSignals(False)
         
+        cur_hk = str(self.config.get("tracking_toggle_key", "f12")).upper()
         if enabled:
-            self.start_btn.setText(f"⏸   추적 일시정지 ({self.config.get('tracking_toggle_key', 'F12').upper()})")
+            self.start_btn.setText(f"⏸   추적 일시정지 ({cur_hk})")
             self.btn_glow.setColor(QColor(239, 68, 68, 160))
             self.status_text.setText("상태: ● 추적 활성화 중 (코끝 추적 동작 중)")
             self.status_text.setStyleSheet("color: #34D399; font-size: 11px; font-weight: bold; margin-top: 4px;")
-            if self.badge_detected is not None:
-                self.badge_detected.setText("추적 활성화 중...")
-                self.badge_detected.setStyleSheet("""
-                    background-color: #064E3B; color: #34D399;
-                    font-size: 10px; font-weight: bold; padding: 2px 8px; border-radius: 4px;
-                """)
         else:
-            self.start_btn.setText(f"▶   START TRACKING ({self.config.get('tracking_toggle_key', 'F12').upper()})")
+            self.start_btn.setText(f"▶   START TRACKING ({cur_hk})")
             self.btn_glow.setColor(QColor(16, 185, 129, 140))
-            self.status_text.setText("상태: 비활성 (F12를 누르거나 위 버튼을 클릭하여 추적 시작)")
+            self.status_text.setText(f"상태: 비활성 ({cur_hk}를 누르거나 위 버튼을 클릭하여 추적 시작)")
             self.status_text.setStyleSheet("color: #64748B; font-size: 11px; font-weight: 500; margin-top: 4px;")
-            if self.badge_detected is not None:
-                self.badge_detected.setText("추적 대기 중...")
-                self.badge_detected.setStyleSheet("""
-                    background-color: #2A1414; color: #EF4444;
-                    font-size: 10px; font-weight: bold; padding: 3px 10px; border-radius: 4px;
-                """)
             config.trim_process_memory()
 
     @Slot(QImage, bool, int, int, int, int, int)
@@ -1793,8 +1784,6 @@ class FaceTrackerGUI(QWidget):
             self.video_canvas.setPixmap(scaled_pix)
             
             self.cam_fps_lbl.setText(f"FPS: {fps} | {w}x{h}")
-            if self.cam_name_lbl is not None:
-                self.cam_name_lbl.setText(f"Device: {self._get_current_cam_name()}")
         except Exception:
             pass
         finally:
@@ -1853,8 +1842,6 @@ class FaceTrackerGUI(QWidget):
             print(f"[카메라 전환] 장치 선택: {cname} (DSHOW ID: {cid})")
             self.config["camera_id"] = cid
             config.save_config(self.config)
-            if self.cam_name_lbl is not None:
-                self.cam_name_lbl.setText(f"Device: {cname}")
             
             # 추적 기능이 켜진 상태(START TRACKING)에서 카메라를 변경하더라도
             # 추적 플래그(is_tracking)는 끄지 않고 그대로 유지!
@@ -1875,23 +1862,7 @@ class FaceTrackerGUI(QWidget):
             self.config[k] = v
         config.save_config(self.config)
         
-        self.sx_slider.setValue(int(defaults.get("sensitivity_x", 25)))
-        self.sy_slider.setValue(int(defaults.get("sensitivity_y", 25)))
-        self.th_slider.setValue(int(defaults.get("motion_threshold", 2)))
-        self.sm_slider.setValue(int(defaults.get("smoothing", 3)))
-        self.acc_slider.setValue(int(defaults.get("acceleration", 5)))
-        self.ci_slider.setValue(int(defaults.get("correction_interval", 5)))
-        self.il_slider.setValue(int(float(defaults.get("illumination_threshold", 10.0)) * 10))
-        self.sp_slider.setValue(int(float(defaults.get("spike_threshold", 15.0)) * 10))
-        
-        self.sx_badge.setText(str(defaults.get("sensitivity_x", 25)))
-        self.sy_badge.setText(str(defaults.get("sensitivity_y", 25)))
-        self.th_badge.setText(str(defaults.get("motion_threshold", 2)))
-        self.sm_badge.setText(str(defaults.get("smoothing", 3)))
-        self.acc_badge.setText(str(defaults.get("acceleration", 5)))
-        self.ci_badge.setText(str(defaults.get("correction_interval", 5)))
-        self.il_badge.setText(f"{float(defaults.get('illumination_threshold', 10.0)):.1f}")
-        self.sp_badge.setText(f"{float(defaults.get('spike_threshold', 15.0)):.1f}px")
+        self._apply_motion_sliders_silently(defaults)
         
         if hasattr(self.tracker, "yunet_filter"):
             self.tracker.yunet_filter.config = self.config
@@ -1924,36 +1895,72 @@ class FaceTrackerGUI(QWidget):
         if self.tracker:
             self.tracker.restart_camera()
 
+    _QT_KEY_NAME_MAP = {
+        Qt.Key.Key_F1: "f1", Qt.Key.Key_F2: "f2", Qt.Key.Key_F3: "f3", Qt.Key.Key_F4: "f4",
+        Qt.Key.Key_F5: "f5", Qt.Key.Key_F6: "f6", Qt.Key.Key_F7: "f7", Qt.Key.Key_F8: "f8",
+        Qt.Key.Key_F9: "f9", Qt.Key.Key_F10: "f10", Qt.Key.Key_F11: "f11", Qt.Key.Key_F12: "f12",
+        Qt.Key.Key_F13: "f13", Qt.Key.Key_F14: "f14", Qt.Key.Key_F15: "f15", Qt.Key.Key_F16: "f16",
+        Qt.Key.Key_F17: "f17", Qt.Key.Key_F18: "f18", Qt.Key.Key_F19: "f19", Qt.Key.Key_F20: "f20",
+        Qt.Key.Key_F21: "f21", Qt.Key.Key_F22: "f22", Qt.Key.Key_F23: "f23", Qt.Key.Key_F24: "f24",
+        Qt.Key.Key_Space: "space", Qt.Key.Key_Return: "enter", Qt.Key.Key_Enter: "enter",
+        Qt.Key.Key_Tab: "tab", Qt.Key.Key_Backspace: "backspace", Qt.Key.Key_Delete: "delete",
+        Qt.Key.Key_Insert: "insert", Qt.Key.Key_Home: "home", Qt.Key.Key_End: "end",
+        Qt.Key.Key_PageUp: "page_up", Qt.Key.Key_PageDown: "page_down",
+        Qt.Key.Key_Up: "up", Qt.Key.Key_Down: "down", Qt.Key.Key_Left: "left", Qt.Key.Key_Right: "right",
+        Qt.Key.Key_Pause: "pause", Qt.Key.Key_CapsLock: "caps_lock",
+        Qt.Key.Key_NumLock: "num_lock", Qt.Key.Key_ScrollLock: "scroll_lock",
+        Qt.Key.Key_Print: "print_screen",
+        Qt.Key.Key_Control: "ctrl", Qt.Key.Key_Alt: "alt", Qt.Key.Key_Shift: "shift",
+    }
+
     def _start_hotkey_recording(self):
+        """Qt 메인 UI 스레드 내에서 안전하게 단축키를 입력받습니다 (pynput 전역 훅 및 스레드 충돌 100% 제거)."""
         if self.is_recording_hotkey:
+            self._finish_hotkey_recording(None)
             return
         self.is_recording_hotkey = True
-        self.hotkey_btn.setText("키 누르는 중...")
+        self.hotkey_btn.setText("원하는 키를 누르세요 (ESC 취소)")
         self.hotkey_btn.setStyleSheet("background-color: #D97706; color: #FFFFFF;")
-        
-        def on_press_temp(key):
-            k_name = ""
-            if hasattr(key, 'name') and key.name:
-                k_name = key.name.lower()
-            elif hasattr(key, 'char') and key.char:
-                k_name = key.char.lower()
-            
-            if k_name:
-                self.config["tracking_toggle_key"] = k_name
-                config.save_config(self.config)
-                self.hotkey_btn.setText("단축키 변경")
-                self.hotkey_btn.setStyleSheet("")
-                self.hk_info_lbl.setText(f"단축키: {k_name.upper()}")
-                self.sc_key_lbl.setText(f"[{k_name.upper()}]")
-                if not self.start_btn.isChecked():
-                    self.start_btn.setText(f"▶   START TRACKING ({k_name.upper()})")
+        self.setFocus()
+        self.grabKeyboard()
+
+    def _finish_hotkey_recording(self, k_name):
+        self.is_recording_hotkey = False
+        try:
+            self.releaseKeyboard()
+        except Exception:
+            pass
+        self.hotkey_btn.setText("단축키 변경")
+        self.hotkey_btn.setStyleSheet("")
+        if k_name:
+            self.config["tracking_toggle_key"] = k_name
+            config.save_config(self.config)
+            self.hk_info_lbl.setText(f"단축키: {k_name.upper()}")
+            self.sc_key_lbl.setText(f"[{k_name.upper()}]")
+            self.sync_tracking_ui(self.start_btn.isChecked())
+
+    def keyPressEvent(self, event):
+        if self.is_recording_hotkey:
+            qt_key = event.key()
+            if qt_key == Qt.Key.Key_Escape:
+                self._finish_hotkey_recording(None)
+                event.accept()
+                return
+            k_name = self._QT_KEY_NAME_MAP.get(qt_key, "")
+            if not k_name:
+                if Qt.Key.Key_A <= qt_key <= Qt.Key.Key_Z:
+                    k_name = chr(qt_key).lower()
+                elif Qt.Key.Key_0 <= qt_key <= Qt.Key.Key_9:
+                    k_name = chr(qt_key)
                 else:
-                    self.start_btn.setText(f"⏸   추적 일시정지 ({k_name.upper()})")
-                self.is_recording_hotkey = False
-                return False
-                
-        self.key_listener = keyboard.Listener(on_press=on_press_temp)
-        self.key_listener.start()
+                    txt = event.text().strip().lower()
+                    if len(txt) == 1 and txt.isprintable():
+                        k_name = txt
+            if k_name:
+                self._finish_hotkey_recording(k_name)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     # ========================================================
     # 머무름 클릭 바(Click Bar) 수명주기 관리 (FindWindowW 완전 배제 · 커널 동기화)
@@ -2081,6 +2088,12 @@ class FaceTrackerGUI(QWidget):
         config.save_config(self.config)
         print(f"[FaceTracker] 페이스 트래커 종료 시 클릭바 함께 닫기 설정 저장됨: {checked}")
 
+    def _on_start_minimized_toggled(self, checked):
+        """Settings 페이지의 '앱 실행 시 창 최소화 상태로 시작' 설정 핸들러"""
+        self.config["start_minimized"] = checked
+        config.save_config(self.config)
+        print(f"[FaceTracker] 앱 실행 시 최소화 시작 설정 저장됨: {checked}")
+
     def _on_click_bar_toggled(self, checked):
         """Home 페이지의 머무름 클릭 바 토글: 현재 클릭바 즉시 켜기/끄기 실시간 제어"""
         if checked:
@@ -2092,8 +2105,26 @@ class FaceTrackerGUI(QWidget):
         """
         FindWindowW 데스크톱 창 순회를 완전히 배제하고,
         직속 프로세스 핸들(poll) 및 커널 Mutex만으로 0.001ms 비블로킹 상태 동기화.
-        (외부 앱이 응답 없음 상태여도 FaceTracker UI 스레드가 절대 멈추지 않음)
+        아울러 중복 실행된 두 번째 인스턴스의 창 활성화 신호(Kernel Event)도 함께 수신합니다.
         """
+        # 0. 두 번째 인스턴스가 창 활성화 신호를 보냈는지 0ms 비블로킹 확인
+        if sys.platform == "win32" and self._show_event_handle:
+            try:
+                import ctypes
+                from ctypes import wintypes
+                kernel32 = ctypes.windll.kernel32
+                kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                kernel32.WaitForSingleObject.restype = wintypes.DWORD
+                kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+                kernel32.ResetEvent.restype = wintypes.BOOL
+                if kernel32.WaitForSingleObject(self._show_event_handle, 0) == 0:
+                    kernel32.ResetEvent(self._show_event_handle)
+                    self.showNormal()
+                    self.raise_()
+                    self.activateWindow()
+            except Exception:
+                pass
+
         is_running = False
         if self.click_bar_process is not None and self.click_bar_process.poll() is None:
             is_running = True
@@ -2220,12 +2251,9 @@ class FaceTrackerGUI(QWidget):
         else:
             print("[FaceTracker] '페이스 트래커 닫을 때 클릭바도 같이 닫기' 설정이 꺼져 있어 클릭바를 유지합니다.")
 
-        # 2. 단축키 녹음 리스너 정리
-        if hasattr(self, 'key_listener') and self.key_listener and self.key_listener.is_alive():
-            try:
-                self.key_listener.stop()
-            except Exception:
-                pass
+        # 2. 단축키 녹음 중이면 키보드 그랩 해제
+        if self.is_recording_hotkey:
+            self._finish_hotkey_recording(None)
 
         # 3. 트래커 스레드 및 웹캠 하드웨어 락 해제
         if self.tracker:

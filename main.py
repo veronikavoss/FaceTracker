@@ -389,9 +389,71 @@ class Win32HotkeyPoller(threading.Thread):
 # 초고속 무중단 네이티브 마우스 컨트롤러 초기화
 mouse = NativeMouseController()
 
+# FaceTracker 단일 인스턴스 보장 및 기존 창 활성화용 커널 객체 이름
+FACETRACKER_MUTEX_NAME = "Local\\FaceTracker_Main_SingleInstance_Mutex"
+FACETRACKER_SHOW_EVENT_NAME = "Local\\FaceTracker_Main_ShowWindow_Event"
+_facetracker_mutex = None
+_facetracker_show_event = None
+
+
+def _acquire_single_instance_or_activate_existing() -> bool:
+    """
+    FaceTracker 중복 실행을 커널 Mutex로 0ms 비블로킹 차단합니다.
+    이미 실행 중이면 FindWindowW 없이 커널 Event로 기존 창 활성화를 요청하고 False를 반환합니다.
+    """
+    global _facetracker_mutex, _facetracker_show_event
+    if sys.platform != "win32":
+        return True
+    try:
+        ERROR_ALREADY_EXISTS = 183
+        EVENT_MODIFY_STATE = 0x0002
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.GetLastError.restype = wintypes.DWORD
+        kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateEventW.restype = wintypes.HANDLE
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.ResetEvent.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        is_relaunch = "--relaunch" in sys.argv
+        attempts = 30 if is_relaunch else 1
+        for attempt in range(attempts):
+            _facetracker_mutex = kernel32.CreateMutexW(None, False, FACETRACKER_MUTEX_NAME)
+            if kernel32.GetLastError() != ERROR_ALREADY_EXISTS:
+                break
+            if attempt < attempts - 1:
+                if _facetracker_mutex:
+                    kernel32.CloseHandle(_facetracker_mutex)
+                    _facetracker_mutex = None
+                time.sleep(0.1)
+                continue
+            h_ev = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, FACETRACKER_SHOW_EVENT_NAME)
+            if h_ev:
+                kernel32.SetEvent(h_ev)
+                kernel32.CloseHandle(h_ev)
+            return False
+
+        _facetracker_show_event = kernel32.CreateEventW(None, True, False, FACETRACKER_SHOW_EVENT_NAME)
+        if _facetracker_show_event:
+            kernel32.ResetEvent(_facetracker_show_event)
+        return True
+    except Exception:
+        return True
+
 
 def main():
-    # 0. 프로세스 우선순위를 HIGH_PRIORITY_CLASS로 즉시 격상 (타 앱 CPU 100% 폭주 시에도 커서 절대 무중단)
+    # 0. 중복 실행 방지 (이미 실행 중이면 기존 창을 앞으로 띄우고 즉시 종료)
+    if not _acquire_single_instance_or_activate_existing():
+        sys.exit(0)
+
+    # 1. 프로세스 우선순위를 HIGH_PRIORITY_CLASS로 즉시 격상 (타 앱 CPU 100% 폭주 시에도 커서 절대 무중단)
     config.elevate_process_priority()
 
     try:
@@ -468,9 +530,12 @@ def main():
 
     tracker_ref[0] = create_tracker()
 
-    # 5. PySide6 GUI 초기화 및 표시
-    gui = FaceTrackerGUI(app_config, tracker_ref[0])
-    gui.show()
+    # 5. PySide6 GUI 초기화 및 표시 (시작 시 최소화 옵션 지원)
+    gui = FaceTrackerGUI(app_config, tracker_ref[0], show_event_handle=_facetracker_show_event)
+    if app_config.get("start_minimized", False):
+        gui.showMinimized()
+    else:
+        gui.show()
 
     # Windows 부팅 직후 셸(DWM) 초기화 시점에도 숨겨진 커서 그래픽이 반드시 깨어나도록 비동기 기상 예약
     mouse.request_wake_cursor()
@@ -557,6 +622,12 @@ def main():
                     cur_tracker.stop_tracker()
                     if cur_tracker.cap and cur_tracker.cap.isOpened():
                         cur_tracker.cap.release()
+            if sys.platform == "win32":
+                kernel32 = ctypes.windll.kernel32
+                if _facetracker_show_event:
+                    kernel32.CloseHandle(_facetracker_show_event)
+                if _facetracker_mutex:
+                    kernel32.CloseHandle(_facetracker_mutex)
         except Exception:
             pass
 

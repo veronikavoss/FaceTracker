@@ -32,7 +32,7 @@ from PySide6.QtCore import Qt, QPoint, QRect, QRectF, QTimer
 from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QCursor, QIcon
 from PySide6.QtWidgets import (
     QApplication, QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
-    QLabel, QDialog, QSlider, QCheckBox, QFrame
+    QLabel, QDialog, QSlider, QCheckBox, QFrame, QComboBox
 )
 
 # ========================================================
@@ -58,7 +58,6 @@ SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
-SWP_NOOWNERZORDER = 0x0200
 SWP_ASYNCWINDOWPOS = 0x4000
 GW_HWNDPREV = 3
 
@@ -96,6 +95,14 @@ user32.mouse_event.argtypes = [
     wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t
 ]
 user32.mouse_event.restype = None
+
+user32.SendMessageW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+]
+user32.SendMessageW.restype = ctypes.c_ssize_t
+
+user32.ReleaseCapture.argtypes = []
+user32.ReleaseCapture.restype = wintypes.BOOL
 
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
@@ -246,6 +253,12 @@ try:
 except Exception:
     pass
 
+BUTTON_SIZE_PRESETS = {
+    "small":  (38, 38, 1.05),
+    "medium": (44, 46, 1.30),
+    "large":  (52, 54, 1.55),
+}
+
 DEFAULT_CONFIG = {
     "active": False,
     "current_mode": "LEFT",
@@ -255,9 +268,16 @@ DEFAULT_CONFIG = {
     "sound_enabled": True,
     "dwell_on_bar": True,
     "always_on_top": True,
+    "button_size": "medium",
+    "show_dwell_progress": True,
     "pos_x": 400,
     "pos_y": 30
 }
+
+def _get_screen_available_geometry(pt: QPoint) -> QRect:
+    """멀티 모니터 환경에서 지정 좌표가 속한 모니터의 사용 가능 영역 반환"""
+    screen = QApplication.screenAt(pt) or QApplication.primaryScreen()
+    return screen.availableGeometry()
 
 def load_config():
     if os.path.exists(CONFIG_PATH):
@@ -297,11 +317,16 @@ class ClickBarButton(QPushButton):
         self.is_continuous = False
         self.is_power_on = True
         self.is_dragging_state = False
-        self.is_drag_active = False
-        self.drag_start_mouse_pos = QPoint()
+        self.icon_scale = 1.30
+        self.dwell_progress = 0.0
         self.setFixedSize(44, 46)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def apply_size(self, width: int, height: int, icon_scale: float):
+        self.icon_scale = icon_scale
+        self.setFixedSize(width, height)
+        self.update()
 
     def mousePressEvent(self, event):
         win: Any = self.window()
@@ -395,12 +420,12 @@ class ClickBarButton(QPushButton):
         inset = max(0.75, border_width / 2.0)
         painter.drawRoundedRect(QRectF(inset, inset, w - inset * 2.0, h - inset * 2.0), 2.5, 2.5)
 
-        # 2. 아이콘 렌더링 (버튼 크기 44x44에 맞춰 1.3배 확대 배치)
+        # 2. 아이콘 렌더링 (버튼 크기 프리셋에 맞춰 비례 확대 배치)
         cx = w / 2.0
         cy = h * 0.375
         painter.save()
         painter.translate(cx, cy)
-        painter.scale(1.3, 1.3)
+        painter.scale(self.icon_scale, self.icon_scale)
         painter.translate(-cx, -cy)
 
         if self.key == "ON/OFF":
@@ -563,6 +588,13 @@ class ClickBarButton(QPushButton):
             label = "ON" if self.is_power_on else "OFF"
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, label)
 
+        # 4. 버튼 내부 초경량 머무름 진행 표시바 (별도 오버레이 창 없이 하단 2.5px 표시)
+        if self.dwell_progress > 0.0:
+            bar_w = max(0.0, (w - 4.0) * min(1.0, self.dwell_progress))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(2, 132, 199)))
+            painter.drawRoundedRect(QRectF(2.0, h - 3.5, bar_w, 2.5), 1.0, 1.0)
+
 # ========================================================
 # 3. 설정 대화상자 (Setup Dialog)
 # ========================================================
@@ -576,7 +608,7 @@ class ClickBarSetupDialog(QDialog):
         self.on_save_callback = on_save_callback
         self.parent_window: Any = parent_window
         self.setWindowTitle("Click Bar 설정")
-        self.setFixedSize(400, 460)
+        self.setFixedSize(410, 540)
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)  # 설정창이 닫혀도 클릭바 앱이 절대 종료되지 않도록 보장
@@ -628,6 +660,23 @@ class ClickBarSetupDialog(QDialog):
             QCheckBox::indicator:checked {
                 background: #0284C7;
                 border-color: #38BDF8;
+            }
+            QComboBox {
+                background-color: #0F172A;
+                color: #F8FAFC;
+                border: 1.5px solid #334155;
+                border-radius: 6px;
+                padding: 5px 10px;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            QComboBox:hover { border-color: #38BDF8; }
+            QComboBox::drop-down { border: none; width: 22px; }
+            QComboBox QAbstractItemView {
+                background-color: #0F172A;
+                color: #F8FAFC;
+                border: 1px solid #38BDF8;
+                selection-background-color: #0284C7;
             }
             QPushButton#SaveBtn {
                 background-color: #0284C7;
@@ -696,7 +745,22 @@ class ClickBarSetupDialog(QDialog):
         rad_box.addWidget(self.rad_slider)
         layout.addLayout(rad_box)
 
-        # 3. 체크박스 옵션들
+        # 3. 버튼 크기 선택 (작게 / 보통 / 크게)
+        size_row = QHBoxLayout()
+        size_lbl = QLabel("버튼 크기 (Button Size):")
+        self.size_combo = QComboBox()
+        self.size_combo.addItem("작게 (38 × 38)", "small")
+        self.size_combo.addItem("보통 (44 × 46 · 기본)", "medium")
+        self.size_combo.addItem("크게 (52 × 54)", "large")
+        cur_sz = str(self.cfg.get("button_size", "medium")).lower()
+        sz_idx = self.size_combo.findData(cur_sz)
+        self.size_combo.setCurrentIndex(sz_idx if sz_idx >= 0 else 1)
+        size_row.addWidget(size_lbl)
+        size_row.addStretch()
+        size_row.addWidget(self.size_combo)
+        layout.addLayout(size_row)
+
+        # 4. 체크박스 옵션들
         self.chk_topmost = QCheckBox("항상 위에 표시 (Always on Top)")
         self.chk_topmost.setChecked(self.cfg.get("always_on_top", True))
         layout.addWidget(self.chk_topmost)
@@ -712,6 +776,10 @@ class ClickBarSetupDialog(QDialog):
         self.chk_dwell_bar = QCheckBox("클릭바 버튼 위에서도 머무름으로 선택 허용")
         self.chk_dwell_bar.setChecked(self.cfg.get("dwell_on_bar", True))
         layout.addWidget(self.chk_dwell_bar)
+
+        self.chk_dwell_progress = QCheckBox("버튼 위 머무름 진행 표시바 보기")
+        self.chk_dwell_progress.setChecked(self.cfg.get("show_dwell_progress", True))
+        layout.addWidget(self.chk_dwell_progress)
 
         layout.addStretch()
 
@@ -735,7 +803,7 @@ class ClickBarSetupDialog(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
-        hwnd = self.winId()
+        hwnd = int(self.winId())
         user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS)
         # 설정창 표시 후에도 클릭바가 항상 더 최우선 최상단이 되도록 보장
         if self.parent_window and hasattr(self.parent_window, '_ensure_topmost') and self.parent_window.cfg.get("always_on_top", True):
@@ -751,10 +819,12 @@ class ClickBarSetupDialog(QDialog):
     def _on_save(self):
         self.cfg["dwell_time"] = self.time_slider.value() / 10.0
         self.cfg["dwell_radius"] = self.rad_slider.value()
+        self.cfg["button_size"] = self.size_combo.currentData() or "medium"
         self.cfg["always_on_top"] = self.chk_topmost.isChecked()
         self.cfg["auto_revert"] = self.chk_revert.isChecked()
         self.cfg["sound_enabled"] = self.chk_sound.isChecked()
         self.cfg["dwell_on_bar"] = self.chk_dwell_bar.isChecked()
+        self.cfg["show_dwell_progress"] = self.chk_dwell_progress.isChecked()
         save_config(self.cfg)
         if self.on_save_callback:
             self.on_save_callback(self.cfg)
@@ -799,7 +869,7 @@ class ClickBarWindow(QWidget):
         self.follow_offset_x = 0
         self.follow_offset_y = 0
         self.follow_move_start_time = 0.0
-        self.on_off_hover_ready = True  # ON/OFF 버튼 마우스 오버 토글 준비 플래그
+        self._progress_btn_key = None  # 머무름 진행 표시바가 표시 중인 버튼 키
         self.setup_dialog = None       # 설정창 인스턴스 (비모달 관리)
         self.last_topmost_check = 0.0  # 최상위 Z-order 보장 주기 관리
 
@@ -906,10 +976,10 @@ class ClickBarWindow(QWidget):
         """내 창 위에 다른 최상위 창이 올라와 Z-order가 밀렸는지 실시간 검사"""
         if not self.isVisible():
             return False
-        hwnd = self.winId()
+        hwnd = int(self.winId())
         prev = user32.GetWindow(hwnd, GW_HWNDPREV)
         if prev and user32.IsWindowVisible(prev):
-            dlg_hwnd = self.setup_dialog.winId() if (self.setup_dialog and self.setup_dialog.isVisible()) else 0
+            dlg_hwnd = int(self.setup_dialog.winId()) if (self.setup_dialog and self.setup_dialog.isVisible()) else 0
             if prev != dlg_hwnd:
                 return True
         return False
@@ -1038,16 +1108,20 @@ class ClickBarWindow(QWidget):
                     self.buttons[k].hide()
 
         visible_count = len(self.buttons) if is_on else 1
-        btn_w = 44
-        btn_h = 46
+        size_key = str(self.cfg.get("button_size", "medium")).lower()
+        btn_w, btn_h, icon_scale = BUTTON_SIZE_PRESETS.get(size_key, BUTTON_SIZE_PRESETS["medium"])
+        for btn in self.buttons.values():
+            btn.apply_size(btn_w, btn_h, icon_scale)
+
         border_px = 1
         target_w = max(btn_w, visible_count * btn_w) + border_px * 2
         target_h = btn_h + border_px * 2
         self.frame.setFixedSize(target_w, target_h)
         self.setFixedSize(target_w, target_h)
 
-        # 화면 우측이나 하단으로 잘려나가지 않도록 화면 경계 보정
-        screen = QApplication.primaryScreen().availableGeometry()
+        # 멀티 모니터 환경에서 현재 클릭바가 위치한 모니터 기준으로 경계 보정
+        center_pt = QPoint(self.x() + target_w // 2, self.y() + target_h // 2)
+        screen = _get_screen_available_geometry(center_pt)
         cur_x = self.x()
         cur_y = self.y()
         new_x = max(screen.left(), min(cur_x, screen.left() + screen.width() - target_w))
@@ -1055,20 +1129,14 @@ class ClickBarWindow(QWidget):
         if new_x != cur_x or new_y != cur_y:
             self.move(new_x, new_y)
 
-    def _toggle_power_by_hover(self):
-        """마우스를 갖다 대면 ON ↔ OFF 자동 전환 (호버 토글)"""
-        if self.on_off_hover_ready:
-            self.on_off_hover_ready = False
-            new_active = not self.cfg.get("active", True)
-            self.cfg["active"] = new_active
-            save_config(self.cfg)
-            self._update_power_ui()
-            if self.cfg.get("sound_enabled", True):
-                play_sound(900 if new_active else 600, 40)
-
-    def _on_off_hover_leave(self):
-        """마우스가 ON/OFF 버튼을 벗어났을 때, 다음 호버 토글 준비 완료"""
-        self.on_off_hover_ready = True
+    def _clear_button_dwell_progress(self):
+        """버튼 내부 머무름 진행 표시바를 즉시 초기화"""
+        if self._progress_btn_key and self._progress_btn_key in self.buttons:
+            btn = self.buttons[self._progress_btn_key]
+            if btn.dwell_progress != 0.0:
+                btn.dwell_progress = 0.0
+                btn.update()
+        self._progress_btn_key = None
 
     def _get_button_under_cursor(self, cur_pos):
         """현재 마우스 커서 위치(QPoint 논리 좌표)에 위치한 버튼(key, btn)을 반환 (외곽 1px 경계 포함)"""
@@ -1242,7 +1310,7 @@ class ClickBarWindow(QWidget):
         self.is_cooling_down = True
         self.cooldown_end_time = time.time() + 0.6
 
-        hwnd = self.winId()
+        hwnd = int(self.winId())
         user32.ReleaseCapture()
         user32.SendMessageW(hwnd, 0x00A1, 2, 0)
 
@@ -1313,9 +1381,9 @@ class ClickBarWindow(QWidget):
 
                 new_x = cur_x + self.follow_offset_x
                 new_y = cur_y + self.follow_offset_y
-                screen = QApplication.primaryScreen().availableGeometry()
-                nx = max(screen.left(), min(new_x, screen.right() - self.width()))
-                ny = max(screen.top(), min(new_y, screen.bottom() - self.height()))
+                screen = _get_screen_available_geometry(cur_pos)
+                nx = max(screen.left(), min(new_x, screen.left() + screen.width() - self.width()))
+                ny = max(screen.top(), min(new_y, screen.top() + screen.height() - self.height()))
                 self.move(nx, ny)
 
                 # 2) 시작 직후 0.6초간은 원하는 새 위치로 이동할 수 있도록 Dwell 자동 고정 유예
@@ -1340,6 +1408,7 @@ class ClickBarWindow(QWidget):
 
             # 1. 커서가 이전에 클릭했던 앵커 반경을 벗어났는지 확인 (쿨다운 해제)
             if self.is_cooling_down:
+                self._clear_button_dwell_progress()
                 if now < self.cooldown_end_time:
                     return
                 dist = ((cur_x - self.dwell_anchor_x)**2 + (cur_y - self.dwell_anchor_y)**2)**0.5
@@ -1355,6 +1424,7 @@ class ClickBarWindow(QWidget):
             dist_from_anchor = ((cur_x - self.dwell_anchor_x)**2 + (cur_y - self.dwell_anchor_y)**2)**0.5
             if dist_from_anchor > self.cfg.get("dwell_radius", 10):
                 # 사용자가 새 위치로 이동 중
+                self._clear_button_dwell_progress()
                 self.dwell_anchor_x = cur_x
                 self.dwell_anchor_y = cur_y
                 self.dwell_start_time = now
@@ -1384,8 +1454,29 @@ class ClickBarWindow(QWidget):
             # 툴바 버튼을 바꿀 때는 오작동을 방지하기 위해 최소 0.25초 보장, 일반 영역은 사용자 지정값(최소 0.1초) 적용
             target_dwell = max(0.25, base_dwell * 1.3) if is_on_bar else base_dwell
 
+            # 4-1. 클릭바 버튼 위 머무름 진행 표시바 갱신 (초경량 버튼 내부 렌더링)
+            if (
+                is_on_bar
+                and target_btn_key
+                and target_btn is not None
+                and not self.is_dragging_mouse
+                and self.cfg.get("dwell_on_bar", True)
+                and self.cfg.get("show_dwell_progress", True)
+                and elapsed < target_dwell
+            ):
+                if self._progress_btn_key != target_btn_key:
+                    self._clear_button_dwell_progress()
+                prog = max(0.0, min(1.0, elapsed / max(0.05, target_dwell)))
+                if abs(target_btn.dwell_progress - prog) >= 0.04:
+                    target_btn.dwell_progress = prog
+                    target_btn.update()
+                self._progress_btn_key = target_btn_key
+            else:
+                self._clear_button_dwell_progress()
+
             # 5. 머무름 시간 도달 시 클릭 트리거!
             if elapsed >= target_dwell:
+                self._clear_button_dwell_progress()
                 self.is_cooling_down = True
                 self.cooldown_end_time = now + 0.35  # 안전 쿨다운
 
@@ -1424,7 +1515,7 @@ class ClickBarWindow(QWidget):
 
         target = widget
         while target and target != dlg:
-            if isinstance(target, (QPushButton, QCheckBox, QSlider)):
+            if isinstance(target, (QPushButton, QCheckBox, QSlider, QComboBox)):
                 break
             target = target.parentWidget()
 
@@ -1442,6 +1533,10 @@ class ClickBarWindow(QWidget):
                 val = int(target.minimum() + ratio * (target.maximum() - target.minimum()))
                 target.setValue(val)
                 handled = True
+            elif isinstance(target, QComboBox):
+                next_idx = (target.currentIndex() + 1) % max(1, target.count())
+                target.setCurrentIndex(next_idx)
+                handled = True
 
         if not handled:
             # 특정 위젯이 잡히지 않은 경우에만 비동기 OS 레벨 마우스 클릭 발생
@@ -1454,16 +1549,6 @@ class ClickBarWindow(QWidget):
         self.cooldown_end_time = time.time() + 0.5
         self.dwell_anchor_x = gx
         self.dwell_anchor_y = gy
-
-    def _trigger_bar_dwell(self, gx, gy):
-        """클릭바 버튼 위에서 머물렀을 때 해당 버튼 활성화 (손을 전혀 쓰지 않는 사용자 지원)"""
-        # 드래그 중일 때는 툴바 버튼 Dwell 엄격히 차단
-        if self.is_dragging_mouse:
-            return
-
-        target_btn_key, _ = self._get_button_under_cursor(QPoint(gx, gy))
-        if target_btn_key:
-            self._on_button_clicked(target_btn_key)
 
     def _trigger_mouse_action(self, gx, gy):
         """선택된 모드에 따른 비동기 윈도우 마우스 이벤트 발생 (UI/타이머 블로킹 0ms)"""
@@ -1505,9 +1590,9 @@ class ClickBarWindow(QWidget):
             play_click_sound()
 
         # [1회 사용 / 연속 사용 복귀 로직]
-        # 1회 사용 모드(not self.is_continuous)인 경우, 마우스 액션 1회 완료 후 즉시 기본 LEFT(연속) 모드로 자동 복귀!
-        # (드래그 모드의 경우 1단계(Down)가 아닌 2단계(Drop 완료) 시 복귀)
-        if not self.is_continuous and mode != "LEFT":
+        # 설정의 auto_revert가 켜져 있고 1회 사용 모드(not self.is_continuous)인 경우,
+        # 마우스 액션 1회 완료 후 즉시 기본 LEFT(연속) 모드로 자동 복귀!
+        if self.cfg.get("auto_revert", True) and not self.is_continuous and mode != "LEFT":
             if mode in ["DOUBLE", "RIGHT"] or (mode == "DRAG" and not self.is_dragging_mouse):
                 self.set_mode("LEFT", is_continuous=True)
 

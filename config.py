@@ -77,7 +77,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "tracking_toggle_key": "f12",  # 활성/비활성 전환 키
     "auto_exposure": True,        # 카메라 자동 노출 활성화
     "lock_fps_low_light": False,  # 수동 노출 고정 여부
-    "low_light_compensation": False, # 낮은 빛 보상 활성화 여부 (기본 해제)
     "target_fps": 30,             # 카메라 타겟 FPS 설정
     "camera_backend": "DSHOW",    # 카메라 백엔드 API
     "camera_width": 640,          # 카메라 해상도 가로
@@ -86,6 +85,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "close_clickbar_on_exit": True, # 페이스 트래커 종료 시 클릭바도 함께 닫기 여부
     "auto_start_windows": False,  # 윈도우 부팅 시 자동 시작 여부
     "auto_start_tracking": False, # 앱 실행 시 코끝 추적 자동 시작 여부
+    "start_minimized": False,     # 앱 실행 시 최소화 상태로 시작 여부
     "current_profile": "기본",
     "profiles": {
         "기본": DEFAULT_PROFILE_DATA.copy()
@@ -145,8 +145,8 @@ def save_config(config):
 def get_current_profile_data(config):
     """현재 슬라이더 설정값을 딕셔너리로 추출"""
     return {
-        "sensitivity_x": config.get("sensitivity_x", 27),
-        "sensitivity_y": config.get("sensitivity_y", 27),
+        "sensitivity_x": config.get("sensitivity_x", 25),
+        "sensitivity_y": config.get("sensitivity_y", 25),
         "motion_threshold": config.get("motion_threshold", 2),
         "smoothing": config.get("smoothing", 3),
         "acceleration": config.get("acceleration", 5),

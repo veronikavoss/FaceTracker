@@ -83,7 +83,7 @@ def run_build():
         "--assume-yes-for-downloads",
         "--jobs=1",
         "--low-memory",
-        "--nofollow-import-to=tkinter,unittest,pytest,pydoc,sqlite3,IPython,jupyter,matplotlib,scipy,mediapipe,psutil",
+        "--nofollow-import-to=tkinter,unittest,pytest,pydoc,sqlite3,IPython,jupyter,matplotlib,scipy,mediapipe,psutil,pynput,PIL,PySide6.QtMultimedia,PySide6.QtNetwork,PySide6.QtPdf,PySide6.QtSvg",
         "--include-module=click_bar",
         "main.py"
     ]

@@ -29,8 +29,14 @@ class EMASmoothingFilter:
             delta0 = 7; factor0 = 1.5; delta1 = 14; factor1 = 2.0
         elif accel == 4:
             delta0 = 7; factor0 = 2.0; delta1 = 14; factor1 = 1.5
-        elif accel >= 5:
+        elif accel == 5:
             delta0 = 7; factor0 = 2.0; delta1 = 14; factor1 = 2.0
+        elif accel > 5:
+            extra = accel - 5
+            delta0 = max(4, 7 - (extra // 2))
+            factor0 = 2.0 + 0.2 * extra
+            delta1 = max(9, 14 - extra)
+            factor1 = 2.0 + 0.2 * extra
         
         self.accel_array = [1.0] * ACCEL_ARRAY_SIZE
         for i in range(min(delta0, ACCEL_ARRAY_SIZE)):

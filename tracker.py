@@ -60,12 +60,14 @@ def enumerate_dshow_cameras():
         return []
     result = []
     ole32 = None
+    co_inited = False
     pDevEnum = ctypes.c_void_p()
     pEnum = ctypes.c_void_p()
     try:
         ole32 = ctypes.windll.ole32
         oleaut32 = ctypes.windll.oleaut32
-        ole32.CoInitialize(None)
+        hr_co = ole32.CoInitialize(None)
+        co_inited = hr_co in (0, 1)
         hr = ole32.CoCreateInstance(
             ctypes.byref(CLSID_SystemDeviceEnum), None, 1,
             ctypes.byref(IID_ICreateDevEnum), ctypes.byref(pDevEnum)
@@ -133,6 +135,11 @@ def enumerate_dshow_cameras():
                 ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vt[2])(pDevEnum)
         except Exception:
             pass
+        if co_inited and ole32 is not None:
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
     return result
 
 def disable_camera_low_light_compensation(target_cam_index=None):
@@ -144,16 +151,28 @@ def disable_camera_low_light_compensation(target_cam_index=None):
     if os.name != 'nt':
         return 0
     count = 0
+    ole32 = None
+    co_inited = False
+    pDevEnum = ctypes.c_void_p()
+    pEnum = ctypes.c_void_p()
+
+    def _release_com(ptr):
+        if ptr and ptr.value:
+            try:
+                vt = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vt[2])(ptr)
+            except Exception:
+                pass
+
     try:
         ole32 = ctypes.windll.ole32
-        ole32.CoInitialize(None)
-        pDevEnum = ctypes.c_void_p()
+        hr_co = ole32.CoInitialize(None)
+        co_inited = hr_co in (0, 1)
         hr = ole32.CoCreateInstance(ctypes.byref(CLSID_SystemDeviceEnum), None, 1, ctypes.byref(IID_ICreateDevEnum), ctypes.byref(pDevEnum))
         if hr != 0 or not pDevEnum:
             return count
         vtable = ctypes.cast(pDevEnum, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
         CreateClassEnumerator = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p), wintypes.DWORD)(vtable[3])
-        pEnum = ctypes.c_void_p()
         hr = CreateClassEnumerator(pDevEnum, ctypes.byref(CLSID_VideoInputDeviceCategory), ctypes.byref(pEnum), 0)
         if hr != 0 or not pEnum:
             return count
@@ -165,34 +184,52 @@ def disable_camera_low_light_compensation(target_cam_index=None):
         fetched = wintypes.ULONG()
         idx = 0
         while EnumNext(pEnum, 1, ctypes.byref(pMoniker), ctypes.byref(fetched)) == 0 and fetched.value == 1:
-            if target_cam_index is None or idx == target_cam_index:
-                vtable_mon = ctypes.cast(pMoniker, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-                BindToObject = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(vtable_mon[8])
-                pFilter = ctypes.c_void_p()
-                if BindToObject(pMoniker, None, None, ctypes.byref(IID_IBaseFilter), ctypes.byref(pFilter)) == 0:
-                    vtable_fil = ctypes.cast(pFilter, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-                    QI = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(vtable_fil[0])
-                    pKsProp = ctypes.c_void_p()
-                    if QI(pFilter, ctypes.byref(IID_IKsPropertySet), ctypes.byref(pKsProp)) == 0:
-                        vtable_ks = ctypes.cast(pKsProp, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-                        KS_Set = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(GUID), wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG)(vtable_ks[3])
+            try:
+                if target_cam_index is None or idx == target_cam_index:
+                    vtable_mon = ctypes.cast(pMoniker, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                    BindToObject = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(vtable_mon[8])
+                    pFilter = ctypes.c_void_p()
+                    if BindToObject(pMoniker, None, None, ctypes.byref(IID_IBaseFilter), ctypes.byref(pFilter)) == 0 and pFilter:
+                        try:
+                            vtable_fil = ctypes.cast(pFilter, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                            QI = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(vtable_fil[0])
+                            pKsProp = ctypes.c_void_p()
+                            if QI(pFilter, ctypes.byref(IID_IKsPropertySet), ctypes.byref(pKsProp)) == 0 and pKsProp:
+                                try:
+                                    vtable_ks = ctypes.cast(pKsProp, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                                    KS_Set = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(GUID), wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG)(vtable_ks[3])
 
-                        # 40바이트 KSPROPERTY_CAMERACONTROL_S 버퍼 (Value=0: 체크 해제, Flags=1: Manual)
-                        buf = (ctypes.c_byte * 40)()
-                        struct.pack_into('<iii', buf, 24, 0, 1, 0)
-                        
-                        # Property 19: KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY (낮은 조도 보상) 해제
-                        hr19 = KS_Set(pKsProp, ctypes.byref(PROPSETID_VIDCAP_CAMERACONTROL), 19, None, 0, ctypes.byref(buf), 40)
-                        if hr19 == 0:
-                            count += 1
+                                    # 40바이트 KSPROPERTY_CAMERACONTROL_S 버퍼 (Value=0: 체크 해제, Flags=1: Manual)
+                                    buf = (ctypes.c_byte * 40)()
+                                    struct.pack_into('<iii', buf, 24, 0, 1, 0)
+                                    
+                                    # Property 19: KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY (낮은 조도 보상) 해제
+                                    hr19 = KS_Set(pKsProp, ctypes.byref(PROPSETID_VIDCAP_CAMERACONTROL), 19, None, 0, ctypes.byref(buf), 40)
+                                    if hr19 == 0:
+                                        count += 1
 
-                        # Property 8: VideoProcAmp_BacklightCompensation (역광 보정/배경빛 보상) 해제
-                        buf8 = (ctypes.c_byte * 40)()
-                        struct.pack_into('<iii', buf8, 24, 0, 1, 0)
-                        KS_Set(pKsProp, ctypes.byref(PROPSETID_VIDCAP_VIDEOPROCAMP), 8, None, 0, ctypes.byref(buf8), 40)
+                                    # Property 8: VideoProcAmp_BacklightCompensation (역광 보정/배경빛 보상) 해제
+                                    buf8 = (ctypes.c_byte * 40)()
+                                    struct.pack_into('<iii', buf8, 24, 0, 1, 0)
+                                    KS_Set(pKsProp, ctypes.byref(PROPSETID_VIDCAP_VIDEOPROCAMP), 8, None, 0, ctypes.byref(buf8), 40)
+                                finally:
+                                    _release_com(pKsProp)
+                        finally:
+                            _release_com(pFilter)
+            finally:
+                _release_com(pMoniker)
+                pMoniker = ctypes.c_void_p()
             idx += 1
     except Exception as e:
         print(f"[카메라] DirectShow 낮은 조도 보상 해제 중 오류: {e}")
+    finally:
+        _release_com(pEnum)
+        _release_com(pDevEnum)
+        if co_inited and ole32 is not None:
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
     return count
 
 class FaceTracker(threading.Thread):
@@ -592,8 +629,7 @@ class FaceTracker(threading.Thread):
         set_current_thread_high_priority()
         with self.camera_lock:
             if not self._open_camera():
-                self.running = False
-                return
+                print("[카메라 대기] 초기 웹캠 연결에 실패했습니다. 장치가 인식될 때까지 백그라운드에서 자동 재시도합니다.")
 
         prev_time = time.time()
         fps_smoothing = 0.9
@@ -626,11 +662,11 @@ class FaceTracker(threading.Thread):
 
                 # 1. 카메라 장치 열림 확인 및 복구
                 if self.cap is None or not self.cap.isOpened():
-                    print("[트래커 복구] 카메라가 닫혀 있어 재연결을 시도합니다...")
+                    self.last_heartbeat = time.time()
                     with self.camera_lock:
                         self._open_camera()
                     if self.cap is None or not self.cap.isOpened():
-                        time.sleep(0.3)
+                        time.sleep(0.8)
                         continue
 
                 # 2. 프레임 캡처 및 연속 실패 감시
@@ -811,7 +847,7 @@ class FaceTracker(threading.Thread):
                                         # 광학 흐름 추적점(cur_x, cur_y)이 신경망이 측정한 실제 코끝(nx, ny)으로부터
                                         # 일정 거리(얼굴 폭의 20% 또는 6px) 이상 멀어지는 순간 즉각 100% 코끝으로 강제 스냅 복귀
                                         max_leash = max(6.0, fw_sm * 0.20)
-                                        if dist_to_nose > 6.0:
+                                        if dist_to_nose > max_leash:
                                             cur_x = nx
                                             cur_y = ny
                                         elif dist_to_nose > 1.5:
